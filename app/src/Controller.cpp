@@ -3,6 +3,7 @@
 #include "Controller.h"
 
 #include "BluetoothLink.h"
+#include "UsbLink.h"
 #include "VideoSource.h"
 #include "WifiJoiner.h"
 
@@ -39,7 +40,8 @@ Controller::Controller(QObject *parent)
       m_bt(new BluetoothLink(this)),
       m_wifiJoiner(new WifiJoiner(this)),
       m_socket(new QTcpSocket(this)),
-      m_video(new VideoSource(this))
+      m_video(new VideoSource(this)),
+      m_usb(new UsbLink(this))
 {
     connect(m_bt, &BluetoothLink::connected, this, &Controller::onBluetoothConnected);
     connect(m_bt, &BluetoothLink::dataReceived, this, &Controller::onBluetoothData);
@@ -59,12 +61,22 @@ Controller::Controller(QObject *parent)
     connect(m_socket, static_cast<void (QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error),
             this, [this](QAbstractSocket::SocketError) {
                 log(QStringLiteral("Connection: ") + m_socket->errorString());
+                if (m_transport != Transport::Tcp && m_session)
+                    return;
                 if (!m_session || m_session->state() != PhoneSession::State::Closed)
                     setStatus(QStringLiteral("Connection lost"), false);
                 endSession();
             });
 
     connect(m_video, &VideoSource::accessUnit, this, &Controller::onAccessUnit, Qt::QueuedConnection);
+
+    connect(m_usb, &UsbLink::stateChanged, this, &Controller::wiredStateChanged);
+    connect(m_usb, &UsbLink::logLine, this, &Controller::log);
+    connect(m_usb, &UsbLink::carConnected, this, &Controller::onUsbCarConnected);
+    connect(m_usb, &UsbLink::dataReceived, this, &Controller::onUsbData);
+    connect(m_usb, &UsbLink::carDisconnected, this, &Controller::onUsbCarDisconnected);
+    if (wiredEnabled())
+        m_usb->setEnabled(true, usbSwitchMode());
 
     QTimer::singleShot(0, this, [this] {
         QString err;
@@ -246,20 +258,36 @@ void Controller::onSocketConnected()
 {
     m_socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
     log(QStringLiteral("Connected to the head unit"));
-    startSession();
+    startSession(Transport::Tcp);
 }
 
-void Controller::startSession()
+void Controller::writeToHeadUnit(const Bytes &b)
 {
+    const QByteArray data(reinterpret_cast<const char *>(b.data()), int(b.size()));
+    if (m_transport == Transport::Usb)
+        m_usb->write(data);
+    else if (m_transport == Transport::Tcp)
+        m_socket->write(data);
+}
+
+void Controller::closeHeadUnitLink()
+{
+    if (m_transport == Transport::Usb)
+        m_usb->closeData();
+    else if (m_transport == Transport::Tcp)
+        m_socket->disconnectFromHost();
+}
+
+void Controller::startSession(Transport transport)
+{
+    m_transport = transport;
     PhoneSession::Config cfg;
     cfg.certPem = readFile(certificatePath()).toStdString();
     cfg.keyPem = readFile(keyPath()).toStdString();
     cfg.deviceName = "Coachman";
 
     PhoneSession::Callbacks cb;
-    cb.send = [this](const Bytes &b) {
-        m_socket->write(reinterpret_cast<const char *>(b.data()), qint64(b.size()));
-    };
+    cb.send = [this](const Bytes &b) { writeToHeadUnit(b); };
     cb.log = [this](const std::string &s) { log(QString::fromStdString(s)); };
     cb.stateChanged = [this](PhoneSession::State s) { onSessionState(s); };
     cb.videoConfigured = [this](const coachman::VideoConfig &vc) { m_videoConfig = vc; };
@@ -273,7 +301,7 @@ void Controller::startSession()
     cb.failed = [this](const std::string &why) {
         setStatus(QString::fromStdString(why), false);
         // close after the current callback has returned
-        QTimer::singleShot(0, m_socket, [this] { m_socket->disconnectFromHost(); });
+        QTimer::singleShot(0, this, [this] { closeHeadUnitLink(); });
     };
 
     m_lastCodecConfig.clear();
@@ -352,12 +380,14 @@ void Controller::onAccessUnit(const QByteArray &data, qint64 ptsUs)
 void Controller::onSocketData()
 {
     const QByteArray data = m_socket->readAll();
-    if (m_session)
+    if (m_session && m_transport == Transport::Tcp)
         m_session->onBytes(reinterpret_cast<const uint8_t *>(data.constData()), size_t(data.size()));
 }
 
 void Controller::onSocketClosed()
 {
+    if (m_transport != Transport::Tcp)
+        return;
     log(QStringLiteral("Head unit connection closed"));
     endSession();
     if (m_busy || m_status == QLatin1String("Streaming"))
@@ -368,6 +398,7 @@ void Controller::endSession()
 {
     m_video->stop();
     m_session.reset();
+    m_transport = Transport::None;
     emit statusChanged();
 }
 
@@ -375,12 +406,99 @@ void Controller::stop()
 {
     if (m_session) {
         m_session->requestShutdown();
-        m_socket->flush();
+        if (m_transport == Transport::Tcp)
+            m_socket->flush();
     }
+    if (m_transport == Transport::Usb)
+        m_usb->closeData(); // the car is then asked to start over; turn Wired off to stop for good
     m_socket->abort();
     m_wifiJoiner->cancel();
     m_bt->close();
     m_bootstrap.reset();
     endSession();
     setStatus(haveCertificate() ? QStringLiteral("Ready") : QStringLiteral("Add a phone certificate in Settings"), false);
+}
+
+bool Controller::wiredEnabled() const
+{
+    return m_settings.value(QStringLiteral("wiredEnabled"), false).toBool();
+}
+
+void Controller::setWiredEnabled(bool on)
+{
+    if (on == wiredEnabled())
+        return;
+    if (on && !haveCertificate()) {
+        setStatus(QStringLiteral("Add a phone certificate in Settings"), false);
+        emit settingsChanged(); // flip the switch back in the UI
+        return;
+    }
+    m_settings.setValue(QStringLiteral("wiredEnabled"), on);
+    emit settingsChanged();
+    if (!on && m_transport == Transport::Usb)
+        stop();
+    m_usb->setEnabled(on, usbSwitchMode());
+}
+
+bool Controller::usbSwitchMode() const
+{
+    return m_settings.value(QStringLiteral("usbSwitchMode"), false).toBool();
+}
+
+void Controller::setUsbSwitchMode(bool on)
+{
+    if (on == usbSwitchMode())
+        return; // the settings page sets this when it opens
+    m_settings.setValue(QStringLiteral("usbSwitchMode"), on);
+    emit settingsChanged();
+    if (wiredEnabled())
+        m_usb->setEnabled(true, on); // re-applies with the new mode
+}
+
+QString Controller::wiredState() const
+{
+    return m_usb->state();
+}
+
+QString Controller::wiredDetail() const
+{
+    return m_usb->detail();
+}
+
+void Controller::checkUsbSupport()
+{
+    m_usb->probe();
+}
+
+void Controller::onUsbCarConnected()
+{
+    if (m_session) {
+        log(QStringLiteral("USB: car connected, but a session is already running"));
+        m_usb->closeData();
+        return;
+    }
+    if (!haveCertificate()) {
+        log(QStringLiteral("USB: car connected, but no phone certificate is set"));
+        m_usb->closeData();
+        return;
+    }
+    m_socket->abort();
+    log(QStringLiteral("Car connected over USB"));
+    setStatus(QStringLiteral("Car connected over USB"), true);
+    startSession(Transport::Usb);
+}
+
+void Controller::onUsbData(const QByteArray &data)
+{
+    if (m_session && m_transport == Transport::Usb)
+        m_session->onBytes(reinterpret_cast<const uint8_t *>(data.constData()), size_t(data.size()));
+}
+
+void Controller::onUsbCarDisconnected()
+{
+    if (m_transport != Transport::Usb)
+        return;
+    log(QStringLiteral("USB link to the car closed"));
+    endSession();
+    setStatus(QStringLiteral("Wired: waiting for the car"), false);
 }

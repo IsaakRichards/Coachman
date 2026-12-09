@@ -58,7 +58,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOACHMAN_BUILD_TESTS=OFF
           cmake --build build -j"$(nproc)"
           mkdir -p coachman-pc-tools
-          cp build/coachman-fakehu build/coachman-phone coachman-pc-tools/
+          cp build/coachman-fakehu build/coachman-phone build/coachman-usbhost coachman-pc-tools/
           strip coachman-pc-tools/*
           tar -czf coachman-pc-tools-linux-x86_64.tar.gz coachman-pc-tools
       - uses: actions/upload-artifact@v4
@@ -134,7 +134,7 @@ jobs:
             echo '```'
             echo "devel-su pkcon install-local harbour-coachman-${version}-${build}.aarch64.rpm"
             echo '```'
-            echo "**PC test tools:** unpack \`coachman-pc-tools-linux-x86_64.tar.gz\` and run \`./coachman-fakehu\`."
+            echo "**PC test tools:** unpack \`coachman-pc-tools-linux-x86_64.tar.gz\` and run \`./coachman-fakehu\` (Wi-Fi test) or \`sudo ./coachman-usbhost\` (USB test)."
           } > notes.md
           ls -l dist
           gh release create "$tag" dist/* \

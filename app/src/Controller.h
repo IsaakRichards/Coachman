@@ -17,6 +17,7 @@
 
 class BluetoothLink;
 class QTcpSocket;
+class UsbLink;
 class VideoSource;
 class WifiJoiner;
 
@@ -34,6 +35,10 @@ class Controller : public QObject
     Q_PROPERTY(QString certificatePath READ certificatePath WRITE setCertificatePath NOTIFY settingsChanged)
     Q_PROPERTY(QString keyPath READ keyPath WRITE setKeyPath NOTIFY settingsChanged)
     Q_PROPERTY(bool haveCertificate READ haveCertificate NOTIFY settingsChanged)
+    Q_PROPERTY(bool wiredEnabled READ wiredEnabled WRITE setWiredEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool usbSwitchMode READ usbSwitchMode WRITE setUsbSwitchMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString wiredState READ wiredState NOTIFY wiredStateChanged)
+    Q_PROPERTY(QString wiredDetail READ wiredDetail NOTIFY wiredStateChanged)
 
 public:
     explicit Controller(QObject *parent = nullptr);
@@ -52,6 +57,12 @@ public:
     void setCertificatePath(const QString &path);
     void setKeyPath(const QString &path);
     bool haveCertificate() const;
+    bool wiredEnabled() const;
+    void setWiredEnabled(bool on);
+    bool usbSwitchMode() const;
+    void setUsbSwitchMode(bool on);
+    QString wiredState() const;
+    QString wiredDetail() const;
 
     Q_INVOKABLE QVariantList pairedDevices() const;
     Q_INVOKABLE void connectWireless(const QString &devicePath);
@@ -59,6 +70,7 @@ public:
     Q_INVOKABLE void continueAfterManualWifi(); // the user joined the car's Wi-Fi by hand
     Q_INVOKABLE void stop();
     Q_INVOKABLE bool generateTestCertificate();
+    Q_INVOKABLE void checkUsbSupport();
 
 signals:
     void statusChanged();
@@ -66,6 +78,7 @@ signals:
     void wifiChanged();
     void lastTouchChanged();
     void settingsChanged();
+    void wiredStateChanged();
     void logLine(const QString &line);
 
 private slots:
@@ -77,12 +90,18 @@ private slots:
     void onSocketData();
     void onSocketClosed();
     void onAccessUnit(const QByteArray &data, qint64 ptsUs);
+    void onUsbCarConnected();
+    void onUsbData(const QByteArray &data);
+    void onUsbCarDisconnected();
 
 private:
     void log(const QString &line);
     void setStatus(const QString &status, bool busy);
     void startTcp(const QString &host, quint16 port);
-    void startSession();
+    enum class Transport { None, Tcp, Usb };
+    void startSession(Transport transport);
+    void writeToHeadUnit(const coachman::Bytes &bytes);
+    void closeHeadUnitLink();
     void endSession();
     void onSessionState(coachman::PhoneSession::State s);
     void onVideoFocus(bool focused);
@@ -92,6 +111,8 @@ private:
     WifiJoiner *m_wifiJoiner;
     QTcpSocket *m_socket;
     VideoSource *m_video;
+    UsbLink *m_usb;
+    Transport m_transport = Transport::None;
 
     std::unique_ptr<coachman::WirelessBootstrap> m_bootstrap;
     std::unique_ptr<coachman::PhoneSession> m_session;

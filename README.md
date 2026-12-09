@@ -17,7 +17,8 @@ Android Auto does, with no Google software involved.
 | Wireless bootstrap messages (Bluetooth RFCOMM: where to connect, car Wi-Fi details) | ✅ done, covered by tests |
 | Fake head unit + PC phone tool, streaming real H.264 end to end over TCP | ✅ done, checked on every push |
 | Sailfish app: Bluetooth via BlueZ, joining the car Wi-Fi via ConnMan, GStreamer test pattern, Silica UI | 🚧 written, **not yet built or run on a device** |
-| Wired USB (the phone acting as a USB accessory) | ⏳ later; depends on the phone's kernel |
+| Wired USB: accessory protocol, FunctionFS descriptors, phone-side helper, relay | ✅ done; core and relay covered by tests |
+| Wired USB on the Callback itself | 🚧 depends on the phone's kernel; run the USB check below |
 | Car UI: maps (Pure Maps), music (MPRIS), calls and messages | ⏳ later |
 
 ## How a session goes
@@ -47,6 +48,51 @@ MEDIA_ACK, touch events, pings     ->
 Frames: `channel(1) flags(1) size(2) [total size(4) on a first frame] payload`, where flags
 are FIRST=1, LAST=2, CONTROL=4 and ENCRYPTED=8. Messages of 16 KiB or more are split, and
 each frame is encrypted on its own. See [`core/include/coachman/`](core/include/coachman).
+
+## Wired (USB)
+
+For wired Android Auto the car is the USB host and the phone must look like an
+*Android accessory* (Google's IDs 18D1:2D00, one interface with a bulk IN and a bulk OUT
+endpoint). After that, the same Android Auto stream flows as over Wi-Fi.
+
+```
+car ──USB──> coachman-usbd (root helper) ──/run/coachman/usbd.data──> Coachman app
+```
+
+* **coachman-usbd** is installed with the app as a system service. It idles until you
+  turn on **Wired (USB)** in Coachman. Then it stops usb-moded, builds its own USB gadget
+  through configfs and relays the USB link to the app. Turning Wired off removes the
+  gadget and starts usb-moded again. While Wired is on, USB file transfer and developer
+  mode over USB are unavailable.
+* It uses **FunctionFS** if the kernel has it (and then answers the car's accessory
+  requests itself), or else the Android kernel's **f_accessory** driver.
+* **Show up to the car as** (Settings): *Accessory right away* presents 18D1:2D00 from
+  the start, which most head units take straight to Android Auto. *Phone first, then
+  switch* behaves like an Android phone: it waits for the car's accessory requests, then
+  reconnects as an accessory.
+
+### Checking the Callback's kernel
+
+In Coachman: Settings → **Check this phone's USB support**. The results appear in the log.
+Or over SSH:
+
+```sh
+devel-su /usr/libexec/harbour-coachman/coachman-usbd --probe
+```
+
+What matters is `configfs usb_gadget: yes`, plus either `can create 'ffs' function: yes`
+or `can create 'accessory' function: yes`.
+
+### Testing with a PC instead of the car
+
+`coachman-usbhost` (in the PC tools on the Releases page) plays the car on the end of a
+USB cable:
+
+1. On the phone: turn on **Wired (USB)** in Coachman.
+2. Plug the phone into your Linux PC.
+3. On the PC: `sudo ./coachman-usbhost --save got.h264`
+   (with *Phone first, then switch*: add `--switch VID:PID`, the phone's IDs from `lsusb`).
+4. `ffplay got.h264` shows what the "car" received.
 
 ## The certificate question
 
@@ -110,7 +156,8 @@ store checks; it is meant for sideloading or Chum.
 
 ```
 core/        portable C++17 protocol library (OpenSSL only)
-tools/       coachman-fakehu (pretend car) and coachman-phone (PC phone side)
+tools/       coachman-fakehu (pretend car over TCP), coachman-usbhost (pretend car over USB),
+             coachman-phone (PC phone side), usbd/ (the phone's wired-mode helper)
 tests/       protocol tests, run in CI with sanitizers
 app/         Sailfish app: Qt 5 / Silica UI, BlueZ, ConnMan, GStreamer
 rpm/         package spec
@@ -118,11 +165,12 @@ rpm/         package spec
 
 ## Next steps
 
-1. Build the app with the SDK and fix whatever the compiler finds.
-2. Phone → fake head unit on a PC over Wi-Fi (no car needed).
-3. Phone → car over Bluetooth: does the car start the wireless handshake? Does it accept the certificate?
+1. Run the USB check on the Callback.
+2. Phone → `coachman-usbhost` on a PC over a cable.
+3. Phone → the Trailblazer's USB port: does the car accept the certificate?
 4. Test picture on the car screen. 🎯
-5. Then the real car UI: an off-screen QML scene encoded instead of the test pattern, touch routed into it, Pure Maps for navigation.
+5. Wireless: phone → car over Bluetooth and Wi-Fi.
+6. Then the real car UI: an off-screen QML scene encoded instead of the test pattern, touch routed into it, Pure Maps for navigation.
 
 ## Credits
 

@@ -3,6 +3,9 @@
 //
 // Host-side tests for the protocol core. Run: ctest, or ./coachman-tests
 #include "FakeHeadUnit.h"
+#include "Relay.h"
+
+#include "coachman/Aoa.h"
 
 #include "coachman/Frame.h"
 #include "coachman/H264.h"
@@ -12,9 +15,17 @@
 #include "coachman/Tls.h"
 #include "coachman/WirelessBootstrap.h"
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -442,6 +453,169 @@ TEST(phone_requires_certificate)
     CHECK(!phone.start());
     CHECK(phone.state() == PhoneSession::State::Failed);
     CHECK(!failure.empty());
+}
+
+TEST(aoa_requests_from_the_car)
+{
+    aoa::RequestHandler h;
+    Bytes reply;
+
+    aoa::ControlRequest getProtocol;
+    getProtocol.requestType = 0xC0; // device-to-host, vendor, device
+    getProtocol.request = aoa::kReqGetProtocol;
+    getProtocol.length = 2;
+    CHECK(h.onSetup(getProtocol, reply) == aoa::RequestHandler::Action::Reply);
+    CHECK(reply == Bytes({2, 0})); // protocol 2, little-endian
+
+    const char *strings[] = {"Android", "Android Auto", "Android Auto", "2.0.1", "https://x", "HU01"};
+    for (int i = 0; i < aoa::StringCount; ++i) {
+        aoa::ControlRequest s;
+        s.requestType = 0x40;
+        s.request = aoa::kReqSendString;
+        s.index = uint16_t(i);
+        s.length = uint16_t(std::strlen(strings[i]) + 1);
+        CHECK(h.onSetup(s, reply) == aoa::RequestHandler::Action::ReadData);
+        h.onData(s, reinterpret_cast<const uint8_t *>(strings[i]), s.length);
+    }
+    CHECK(h.string(aoa::Manufacturer) == "Android");
+    CHECK(h.string(aoa::Model) == "Android Auto");
+    CHECK(h.describe() == "Android / Android Auto / 2.0.1");
+    CHECK(!h.startRequested());
+
+    aoa::ControlRequest start;
+    start.requestType = 0x40;
+    start.request = aoa::kReqStart;
+    CHECK(h.onSetup(start, reply) == aoa::RequestHandler::Action::Ack);
+    CHECK(h.startRequested());
+
+    aoa::ControlRequest standard; // e.g. GET_STATUS: not ours
+    standard.requestType = 0x80;
+    standard.request = 0;
+    CHECK(h.onSetup(standard, reply) == aoa::RequestHandler::Action::Stall);
+    aoa::ControlRequest badIndex = start;
+    badIndex.request = aoa::kReqSendString;
+    badIndex.index = 9;
+    badIndex.length = 3;
+    CHECK(h.onSetup(badIndex, reply) == aoa::RequestHandler::Action::Stall);
+}
+
+TEST(functionfs_descriptor_blobs)
+{
+    const Bytes d = aoa::functionFsDescriptors(true);
+    auto le32 = [&](size_t at) { return uint32_t(d[at] | (d[at + 1] << 8) | (d[at + 2] << 16) | (uint32_t(d[at + 3]) << 24)); };
+    CHECK(le32(0) == 3);           // FUNCTIONFS_DESCRIPTORS_MAGIC_V2
+    CHECK(le32(4) == d.size());    // length
+    CHECK(le32(8) == (1 | 2 | 4 | 64)); // FS, HS, SS, ALL_CTRL_RECIP
+    CHECK(le32(12) == 3 && le32(16) == 3 && le32(20) == 5);
+    // 3 x (9 + 7 + 7) + (9 + 7 + 6 + 7 + 6) after the 24-byte header
+    CHECK(d.size() == 105); // 24-byte header + full speed 23 + high speed 23 + super speed 35
+    // the descriptors themselves parse as one interface with bulk in/out
+    aoa::BulkEndpoints eps;
+    CHECK(aoa::findBulkEndpoints(d.data() + 24 + 23, 23, eps)); // the high-speed set
+    CHECK(eps.in == 0x81 && eps.out == 0x02 && eps.maxPacket == 512);
+
+    const Bytes noRecip = aoa::functionFsDescriptors(false);
+    CHECK(noRecip.size() == d.size() && noRecip[8] == 7);
+
+    const Bytes s = aoa::functionFsStrings("Android Accessory Interface");
+    CHECK(s[0] == 2 && s[4] == s.size() && s[8] == 1 && s[12] == 1);
+    CHECK(s[16] == 0x09 && s[17] == 0x04 && s.back() == 0);
+}
+
+TEST(usb_descriptor_parsing_picks_first_interface)
+{
+    // config header, interface 0 (bulk in 0x81, bulk out 0x01, interrupt 0x82), interface 1 (bulk 0x83/0x03)
+    const Bytes cfg = {9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+                       9, 4, 0, 0, 3, 0xff, 0xff, 0, 0,
+                       7, 5, 0x82, 3, 8, 0, 10,
+                       7, 5, 0x81, 2, 0, 2, 0,
+                       7, 5, 0x01, 2, 0, 2, 0,
+                       9, 4, 1, 0, 2, 0xff, 0, 0, 0,
+                       7, 5, 0x83, 2, 0, 2, 0,
+                       7, 5, 0x03, 2, 0, 2, 0};
+    aoa::BulkEndpoints eps;
+    CHECK(aoa::findBulkEndpoints(cfg.data(), cfg.size(), eps));
+    CHECK(eps.interfaceNumber == 0 && eps.in == 0x81 && eps.out == 0x01 && eps.maxPacket == 512);
+    const Bytes none = {9, 2, 0, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 0, 0xff, 0, 0, 0};
+    CHECK(!aoa::findBulkEndpoints(none.data(), none.size(), eps));
+}
+
+// The phone's USB helper relays bytes between the car (USB endpoints) and the app.
+// Here socketpairs stand in for both, with a full Android Auto session through it.
+TEST(usb_relay_carries_a_full_session)
+{
+    int car[2], app[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, car) == 0);
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, app) == 0);
+    // car[0]: the "endpoints" seen by the relay; car[1]: the car. app[0]: relay side; app[1]: the app.
+    std::vector<std::string> relayLog;
+    std::mutex logLock;
+    auto *relay = new Relay(car[0], car[0], app[0],
+                            [&](const std::string &s) {
+                                std::lock_guard<std::mutex> g(logLock);
+                                relayLog.push_back(s);
+                            },
+                            512);
+    relay->start();
+
+    auto writeAllFd = [](int fd, const Bytes &b) {
+        size_t off = 0;
+        while (off < b.size()) {
+            const ssize_t n = ::write(fd, b.data() + off, b.size() - off);
+            if (n <= 0)
+                return;
+            off += size_t(n);
+        }
+    };
+    PhoneSession::Callbacks pcb;
+    bool focused = false;
+    pcb.send = [&](const Bytes &b) { writeAllFd(app[1], b); };
+    pcb.videoFocus = [&](bool f) { focused = f; };
+    PhoneSession phone({certs().phoneCert, certs().phoneKey, "USB phone", "Sailfish OS"}, pcb);
+    FakeHeadUnit hu({certs().huCert, certs().huKey, false, 4, kRes480p}, [&](const Bytes &b) { writeAllFd(car[1], b); });
+
+    auto pump = [&](int ms) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        uint8_t buf[65536];
+        while (std::chrono::steady_clock::now() < until) {
+            pollfd p[2] = {{car[1], POLLIN, 0}, {app[1], POLLIN, 0}};
+            if (::poll(p, 2, 20) <= 0)
+                continue;
+            if (p[0].revents & POLLIN) {
+                const ssize_t n = ::read(car[1], buf, sizeof buf);
+                if (n > 0)
+                    hu.onBytes(buf, size_t(n));
+            }
+            if (p[1].revents & POLLIN) {
+                const ssize_t n = ::read(app[1], buf, sizeof buf);
+                if (n > 0)
+                    phone.onBytes(buf, size_t(n));
+            }
+        }
+    };
+
+    CHECK(phone.start());
+    CHECK(hu.start());
+    pump(1500);
+    CHECK(phone.state() == PhoneSession::State::Streaming);
+    CHECK(focused);
+    CHECK(phone.sendCodecConfig(Bytes(511, 1))); // 2 + 511 + header: lengths near packet multiples
+    CHECK(phone.sendVideoFrame(1, Bytes(1018, 2)));
+    pump(300);
+    CHECK(phone.sendVideoFrame(2, Bytes(40000, 3)));
+    pump(500);
+    CHECK(hu.stats().frames == 2);
+    CHECK(hu.stats().codecConfigs == 1);
+    CHECK(relay->bytesFromCar() > 0 && relay->bytesToCar() > 40000);
+
+    ::shutdown(car[1], SHUT_RDWR); // the car is unplugged
+    for (int i = 0; i < 100 && !relay->finished(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(relay->finished());
+    delete relay; // joins both threads
+    ::close(car[0]);
+    ::close(car[1]);
+    ::close(app[1]);
 }
 
 int main()

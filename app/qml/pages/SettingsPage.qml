@@ -48,6 +48,26 @@ Page {
                 onClicked: coachman.generateTestCertificate()
             }
 
+            SectionHeader { text: "Wired (USB)" }
+            ComboBox {
+                label: "Show up to the car as"
+                currentIndex: coachman.usbSwitchMode ? 1 : 0
+                menu: ContextMenu {
+                    MenuItem { text: "Accessory right away" }
+                    MenuItem { text: "Phone first, then switch" }
+                }
+                description: "Try the other one if the car does not react when you plug in."
+                onCurrentIndexChanged: coachman.usbSwitchMode = currentIndex === 1
+            }
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "Check this phone's USB support"
+                onClicked: {
+                    coachman.checkUsbSupport()
+                    pageStack.pop()
+                }
+            }
+
             SectionHeader { text: "Last head unit" }
             DetailItem {
                 label: "Certificate fingerprint"

@@ -1,0 +1,14 @@
+[Unit]
+Description=Coachman wired Android Auto helper
+Documentation=https://github.com/IsaakRichards/Coachman
+After=usb-moded.service
+
+[Service]
+# Idle until the Coachman app turns wired mode on; then it takes the USB port
+# from usb-moded, and gives it back when wired mode is turned off.
+ExecStart=/usr/libexec/harbour-coachman/coachman-usbd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

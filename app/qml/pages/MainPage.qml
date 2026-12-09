@@ -54,6 +54,17 @@ Page {
                 }
             }
 
+            TextSwitch {
+                text: "Wired (USB)"
+                description: coachman.wiredEnabled
+                             ? (coachman.wiredDetail.length ? coachman.wiredDetail : "Starting…")
+                             : "Plug into the car's USB port. Turn this off to use USB with a computer again."
+                checked: coachman.wiredEnabled
+                automaticCheck: false
+                busy: coachman.wiredEnabled && coachman.wiredState === "off"
+                onClicked: coachman.wiredEnabled = !coachman.wiredEnabled
+            }
+
             DetailItem {
                 label: "Head unit"
                 value: coachman.headUnit

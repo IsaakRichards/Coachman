@@ -12,6 +12,7 @@ add_executable(harbour-coachman
     src/BluetoothLink.cpp
     src/VideoSource.cpp
     src/WifiJoiner.cpp
+    src/UsbLink.cpp
 )
 target_link_libraries(harbour-coachman PRIVATE
     coachman-core
@@ -20,6 +21,7 @@ target_link_libraries(harbour-coachman PRIVATE
 )
 
 install(TARGETS harbour-coachman RUNTIME DESTINATION bin)
+install(FILES ${CMAKE_SOURCE_DIR}/rpm/coachman-usbd.service DESTINATION lib/systemd/system)
 install(DIRECTORY qml DESTINATION share/harbour-coachman)
 install(FILES ${CMAKE_SOURCE_DIR}/harbour-coachman.desktop DESTINATION share/applications)
 foreach(size 86x86 108x108 128x128 172x172)

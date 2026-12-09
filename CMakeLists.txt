@@ -9,11 +9,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # The Sailfish app needs the Sailfish SDK (Qt 5, Silica, GStreamer).
 option(COACHMAN_BUILD_APP "Build the Sailfish OS app" OFF)
 option(COACHMAN_BUILD_TESTS "Build the protocol tests" ON)
-option(COACHMAN_BUILD_TOOLS "Build the PC tools (fake head unit, phone CLI)" ON)
+option(COACHMAN_BUILD_TOOLS "Build the PC tools (fake head units over TCP and USB, phone CLI)" ON)
+option(COACHMAN_BUILD_USBD "Build coachman-usbd, the phone's root helper for wired Android Auto" ON)
 
 find_package(OpenSSL REQUIRED)
 
 add_library(coachman-core STATIC
+    core/src/Aoa.cpp
     core/src/Frame.cpp
     core/src/H264.cpp
     core/src/Messages.cpp
@@ -35,7 +37,23 @@ if(COACHMAN_BUILD_TESTS OR COACHMAN_BUILD_TOOLS)
     target_link_libraries(coachman-fakehu-lib PUBLIC coachman-core)
 endif()
 
+find_package(Threads REQUIRED)
+
+if(COACHMAN_BUILD_USBD OR COACHMAN_BUILD_TESTS)
+    add_library(coachman-relay STATIC tools/usbd/Relay.cpp)
+    target_include_directories(coachman-relay PUBLIC tools/usbd)
+    target_link_libraries(coachman-relay PUBLIC Threads::Threads)
+endif()
+
+if(COACHMAN_BUILD_USBD)
+    add_executable(coachman-usbd tools/usbd/main.cpp tools/usbd/Gadget.cpp)
+    target_link_libraries(coachman-usbd PRIVATE coachman-core coachman-relay)
+    install(TARGETS coachman-usbd RUNTIME DESTINATION libexec/harbour-coachman)
+endif()
+
 if(COACHMAN_BUILD_TOOLS)
+    add_executable(coachman-usbhost tools/usbhost/main.cpp)
+    target_link_libraries(coachman-usbhost PRIVATE coachman-fakehu-lib Threads::Threads)
     add_executable(coachman-fakehu tools/fakehu/main.cpp)
     target_link_libraries(coachman-fakehu PRIVATE coachman-fakehu-lib)
     add_executable(coachman-phone tools/phone/main.cpp)
@@ -45,7 +63,7 @@ endif()
 if(COACHMAN_BUILD_TESTS)
     enable_testing()
     add_executable(coachman-tests tests/test_core.cpp)
-    target_link_libraries(coachman-tests PRIVATE coachman-fakehu-lib)
+    target_link_libraries(coachman-tests PRIVATE coachman-fakehu-lib coachman-relay)
     add_test(NAME coachman-tests COMMAND coachman-tests)
 endif()
 
