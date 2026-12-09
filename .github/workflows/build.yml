@@ -1,0 +1,131 @@
+name: Build and release
+
+# Every push to main is tested, built for Sailfish OS (aarch64 + armv7hl) and
+# published as a GitHub release with the RPMs and the PC test tools attached.
+# Pull requests and other branches get the same checks, without a release.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SFOS_RELEASE: 5.0.0.43
+
+jobs:
+  core:
+    name: Protocol tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libssl-dev ffmpeg
+      - name: Build with sanitizers
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+                -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build build -j"$(nproc)"
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Fake head unit end-to-end over TCP
+        run: |
+          ffmpeg -loglevel error -f lavfi -i testsrc=size=800x480:rate=30 -t 3 -pix_fmt yuv420p \
+                 -c:v libx264 -profile:v baseline -x264-params slices=1:keyint=30 -f h264 clip.h264
+          ./build/coachman-fakehu --port 15288 --save got.h264 > hu.log 2>&1 &
+          sleep 1
+          timeout 6 ./build/coachman-phone 127.0.0.1 15288 --h264 clip.h264 || true
+          sleep 1
+          kill %1 || true
+          cat hu.log
+          frames=$(ffprobe -v error -count_frames -select_streams v:0 \
+                   -show_entries stream=nb_read_frames -of csv=p=0 got.h264)
+          echo "head unit decoded $frames frames"
+          test "$frames" -gt 60
+
+  pc-tools:
+    name: PC test tools
+    # Built on 22.04 so the binaries also run on Linux Mint 21.x and newer.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake g++ libssl-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOACHMAN_BUILD_TESTS=OFF
+          cmake --build build -j"$(nproc)"
+          mkdir -p coachman-pc-tools
+          cp build/coachman-fakehu build/coachman-phone coachman-pc-tools/
+          strip coachman-pc-tools/*
+          tar -czf coachman-pc-tools-linux-x86_64.tar.gz coachman-pc-tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc-tools
+          path: coachman-pc-tools-linux-x86_64.tar.gz
+
+  sailfish:
+    name: Sailfish OS ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, armv7hl]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Number the package by build
+        # A rising Release number lets the phone install each build as an update.
+        run: sed -i "s/^Release:.*/Release:    ${{ github.run_number }}/" rpm/harbour-coachman.spec
+      - name: Free disk space for the SDK image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build RPM
+        # coderus/github-sfos-build, sfos5 branch (pinned)
+        uses: coderus/github-sfos-build@67702884a1b192d1dfdb2fc5ec6e908e9e274855
+        with:
+          release: ${{ env.SFOS_RELEASE }}
+          arch: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-${{ matrix.arch }}
+          path: RPMS/*.rpm
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [core, pc-tools, sailfish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^Version: *//p' rpm/harbour-coachman.spec)
+          build=${{ github.run_number }}
+          tag="v${version}-build${build}"
+          {
+            echo "Automatic build of \`${GITHUB_SHA::7}\` for Sailfish OS ${SFOS_RELEASE} and newer."
+            echo
+            echo "**Changes:**"
+            git log -1 --format='%s%n%n%b' "$GITHUB_SHA"
+            echo
+            echo "**Install on the phone** (aarch64 for current phones, armv7hl for older 32-bit ones):"
+            echo '```'
+            echo "devel-su pkcon install-local harbour-coachman-${version}-${build}.aarch64.rpm"
+            echo '```'
+            echo "**PC test tools:** unpack \`coachman-pc-tools-linux-x86_64.tar.gz\` and run \`./coachman-fakehu\`."
+          } > notes.md
+          ls -l dist
+          gh release create "$tag" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Coachman ${version} (build ${build})" \
+            --notes-file notes.md

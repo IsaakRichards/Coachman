@@ -15,7 +15,7 @@ Android Auto does, with no Google software involved.
 |---|---|
 | Protocol core (framing, TLS, version, service discovery, channels, video setup, acks, touch, ping, shutdown) | ✅ done, covered by tests |
 | Wireless bootstrap messages (Bluetooth RFCOMM: where to connect, car Wi-Fi details) | ✅ done, covered by tests |
-| Fake head unit + PC phone tool, streaming real H.264 end to end over TCP | ✅ done, runs in CI |
+| Fake head unit + PC phone tool, streaming real H.264 end to end over TCP | ✅ done, checked on every push |
 | Sailfish app: Bluetooth via BlueZ, joining the car Wi-Fi via ConnMan, GStreamer test pattern, Silica UI | 🚧 written, **not yet built or run on a device** |
 | Wired USB (the phone acting as a USB accessory) | ⏳ later; depends on the phone's kernel |
 | Car UI: maps (Pure Maps), music (MPRIS), calls and messages | ⏳ later |
@@ -81,7 +81,18 @@ ffplay got.h264                     # what the "car" received
 The phone app can connect to the same fake head unit: on the Callback, pull down and
 choose **Connect to test head unit**, then enter the PC's IP address.
 
-## Build the Sailfish app
+## Releases
+
+Every push to `main` is tested, built for Sailfish OS (aarch64 and armv7hl, against
+Sailfish OS 5.0 and newer) and published on the
+[Releases page](https://github.com/IsaakRichards/Coachman/releases) with the RPMs and
+the PC test tools. If any step fails, no release is made for that push. On the phone:
+
+```sh
+devel-su pkcon install-local harbour-coachman-*.aarch64.rpm
+```
+
+## Build the Sailfish app yourself
 
 With the [Sailfish SDK](https://docs.sailfishos.org/Tools/Sailfish_SDK/):
 
