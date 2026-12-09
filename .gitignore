@@ -1,0 +1,6 @@
+build/
+RPMS/
+*.rpm
+*.h264
+*.pem
+.sfdk/

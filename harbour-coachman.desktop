@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Coachman
+Comment=Android Auto for your car's screen
+Icon=harbour-coachman
+Exec=harbour-coachman
+X-Nemo-Application-Type=silica-qt5
+
+[X-Sailjail]
+# Needs Bluetooth RFCOMM through BlueZ and ConnMan to join the car's Wi-Fi.
+Sandboxing=Disabled
+OrganizationName=org.isaakrichards
+ApplicationName=harbour-coachman

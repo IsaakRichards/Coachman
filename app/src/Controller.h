@@ -1,0 +1,108 @@
+// Coachman — Android Auto projection for Sailfish OS
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ties the pieces together for the QML UI:
+//   Bluetooth bootstrap -> join car Wi-Fi -> TCP -> PhoneSession -> video.
+#pragma once
+
+#include "coachman/PhoneSession.h"
+#include "coachman/WirelessBootstrap.h"
+
+#include <QObject>
+#include <QSettings>
+#include <QString>
+#include <QVariantList>
+
+#include <memory>
+
+class BluetoothLink;
+class QTcpSocket;
+class VideoSource;
+class WifiJoiner;
+
+class Controller : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
+    Q_PROPERTY(bool streaming READ streaming NOTIFY statusChanged)
+    Q_PROPERTY(QString headUnit READ headUnit NOTIFY headUnitChanged)
+    Q_PROPERTY(QString headUnitFingerprint READ headUnitFingerprint NOTIFY headUnitChanged)
+    Q_PROPERTY(QString wifiSsid READ wifiSsid NOTIFY wifiChanged)
+    Q_PROPERTY(QString wifiKey READ wifiKey NOTIFY wifiChanged)
+    Q_PROPERTY(QString lastTouch READ lastTouch NOTIFY lastTouchChanged)
+    Q_PROPERTY(QString certificatePath READ certificatePath WRITE setCertificatePath NOTIFY settingsChanged)
+    Q_PROPERTY(QString keyPath READ keyPath WRITE setKeyPath NOTIFY settingsChanged)
+    Q_PROPERTY(bool haveCertificate READ haveCertificate NOTIFY settingsChanged)
+
+public:
+    explicit Controller(QObject *parent = nullptr);
+    ~Controller();
+
+    QString status() const { return m_status; }
+    bool busy() const { return m_busy; }
+    bool streaming() const;
+    QString headUnit() const { return m_headUnit; }
+    QString headUnitFingerprint() const { return m_fingerprint; }
+    QString wifiSsid() const { return QString::fromStdString(m_wifi.ssid); }
+    QString wifiKey() const { return QString::fromStdString(m_wifi.key); }
+    QString lastTouch() const { return m_lastTouch; }
+    QString certificatePath() const;
+    QString keyPath() const;
+    void setCertificatePath(const QString &path);
+    void setKeyPath(const QString &path);
+    bool haveCertificate() const;
+
+    Q_INVOKABLE QVariantList pairedDevices() const;
+    Q_INVOKABLE void connectWireless(const QString &devicePath);
+    Q_INVOKABLE void connectDirect(const QString &host, int port);
+    Q_INVOKABLE void continueAfterManualWifi(); // the user joined the car's Wi-Fi by hand
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE bool generateTestCertificate();
+
+signals:
+    void statusChanged();
+    void headUnitChanged();
+    void wifiChanged();
+    void lastTouchChanged();
+    void settingsChanged();
+    void logLine(const QString &line);
+
+private slots:
+    void onBluetoothConnected(const QString &name);
+    void onBluetoothData(const QByteArray &data);
+    void onWifiJoined(const QString &ipv4);
+    void onWifiFailed(const QString &reason, int status);
+    void onSocketConnected();
+    void onSocketData();
+    void onSocketClosed();
+    void onAccessUnit(const QByteArray &data, qint64 ptsUs);
+
+private:
+    void log(const QString &line);
+    void setStatus(const QString &status, bool busy);
+    void startTcp(const QString &host, quint16 port);
+    void startSession();
+    void endSession();
+    void onSessionState(coachman::PhoneSession::State s);
+    void onVideoFocus(bool focused);
+
+    QSettings m_settings;
+    BluetoothLink *m_bt;
+    WifiJoiner *m_wifiJoiner;
+    QTcpSocket *m_socket;
+    VideoSource *m_video;
+
+    std::unique_ptr<coachman::WirelessBootstrap> m_bootstrap;
+    std::unique_ptr<coachman::PhoneSession> m_session;
+    coachman::WifiDetails m_wifi;
+    coachman::VideoConfig m_videoConfig;
+
+    QString m_status;
+    bool m_busy = false;
+    QString m_headUnit;
+    QString m_fingerprint;
+    QString m_lastTouch;
+    QByteArray m_lastCodecConfig;
+    bool m_needKeyframe = true;
+};
