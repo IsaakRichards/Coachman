@@ -456,15 +456,19 @@ void Daemon::handleEp0()
                     m_aoa.onData(req, buf.data(), size_t(r));
                 break;
             }
-            case aoa::RequestHandler::Action::Ack:
-                (void)::read(m_ep0, &dummy, 0);
+            case aoa::RequestHandler::Action::Ack: {
+                // a zero-length read completes the status stage
+                const ssize_t r = ::read(m_ep0, &dummy, 0);
+                if (r < 0)
+                    log(std::string("ep0 ack: ") + std::strerror(errno));
                 break;
-            case aoa::RequestHandler::Action::Stall:
-                if (req.isIn())
-                    (void)::read(m_ep0, &dummy, 0);
-                else
-                    (void)::write(m_ep0, &dummy, 0);
+            }
+            case aoa::RequestHandler::Action::Stall: {
+                // FunctionFS stalls when we do I/O in the wrong direction; the call is meant to fail
+                const ssize_t r = req.isIn() ? ::read(m_ep0, &dummy, 0) : ::write(m_ep0, &dummy, 0);
+                static_cast<void>(r);
                 break;
+            }
             }
             if (m_aoa.startRequested()) {
                 m_aoa.clearStart();
