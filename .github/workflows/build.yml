@@ -77,15 +77,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Number the package by build
         # A rising Release number lets the phone install each build as an update.
-        run: sed -i "s/^Release:.*/Release:    ${{ github.run_number }}/" rpm/harbour-coachman.spec
+        run: |
+          sed -i "s/^Release:.*/Release:    ${{ github.run_number }}/" rpm/harbour-coachman.spec
+          grep '^Release' rpm/harbour-coachman.spec
       - name: Free disk space for the SDK image
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Build RPM
-        # coderus/github-sfos-build, sfos5 branch (pinned)
-        uses: coderus/github-sfos-build@67702884a1b192d1dfdb2fc5ec6e908e9e274855
-        with:
-          release: ${{ env.SFOS_RELEASE }}
-          arch: ${{ matrix.arch }}
+      - name: Build RPM in the Sailfish SDK
+        # The coderus/sailfishos-platform-sdk image carries the Sailfish build targets (mb2).
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p RPMS && chmod a+w RPMS
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE":/workspace \
+            -e SFOS_RELEASE -e ARCH \
+            "coderus/sailfishos-platform-sdk:${SFOS_RELEASE}" \
+            /bin/bash -c 'set -ex
+              mkdir -p ~/build && cp -r /workspace/. ~/build/ && cd ~/build
+              rm -rf RPMS build
+              mb2 -t "SailfishOS-${SFOS_RELEASE}-${ARCH}" build
+              cp RPMS/*.rpm /workspace/RPMS/'
+          ls -l RPMS
       - uses: actions/upload-artifact@v4
         with:
           name: rpm-${{ matrix.arch }}
