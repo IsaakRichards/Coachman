@@ -98,7 +98,9 @@ USB cable:
 
 Cars only accept a phone that presents a certificate they trust, and **Coachman ships
 none**. The app lets you point at your own certificate and key (PEM files) in Settings,
-or make a self-signed test certificate. The test certificate works with the fake head
+or make a self-signed test certificate. You can also load a certificate from a
+**URL** (Settings → Certificate URL) — handy for a community certificate that works on
+older head units, or your own hosted one. Coachman ships no certificate of its own. The test certificate works with the fake head
 unit; real cars will most likely refuse it, and the log then says *"the head unit
 rejected the phone certificate"*. Getting past that on a given car is the open question
 for this project, so test that before building anything else on top.

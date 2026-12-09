@@ -16,6 +16,7 @@
 #include <memory>
 
 class BluetoothLink;
+class QNetworkAccessManager;
 class QTcpSocket;
 class UsbLink;
 class VideoSource;
@@ -35,6 +36,8 @@ class Controller : public QObject
     Q_PROPERTY(QString certificatePath READ certificatePath WRITE setCertificatePath NOTIFY settingsChanged)
     Q_PROPERTY(QString keyPath READ keyPath WRITE setKeyPath NOTIFY settingsChanged)
     Q_PROPERTY(bool haveCertificate READ haveCertificate NOTIFY settingsChanged)
+    Q_PROPERTY(QString certUrl READ certUrl WRITE setCertUrl NOTIFY settingsChanged)
+    Q_PROPERTY(QString keyUrl READ keyUrl WRITE setKeyUrl NOTIFY settingsChanged)
     Q_PROPERTY(bool wiredEnabled READ wiredEnabled WRITE setWiredEnabled NOTIFY settingsChanged)
     Q_PROPERTY(bool usbSwitchMode READ usbSwitchMode WRITE setUsbSwitchMode NOTIFY settingsChanged)
     Q_PROPERTY(QString wiredState READ wiredState NOTIFY wiredStateChanged)
@@ -57,6 +60,10 @@ public:
     void setCertificatePath(const QString &path);
     void setKeyPath(const QString &path);
     bool haveCertificate() const;
+    QString certUrl() const;
+    QString keyUrl() const;
+    void setCertUrl(const QString &url);
+    void setKeyUrl(const QString &url);
     bool wiredEnabled() const;
     void setWiredEnabled(bool on);
     bool usbSwitchMode() const;
@@ -70,6 +77,10 @@ public:
     Q_INVOKABLE void continueAfterManualWifi(); // the user joined the car's Wi-Fi by hand
     Q_INVOKABLE void stop();
     Q_INVOKABLE bool generateTestCertificate();
+    // Downloads a certificate (and key, or a combined PEM if keyUrl is empty) the user points at.
+    Q_INVOKABLE void downloadCertificate(const QString &certUrl, const QString &keyUrl);
+    // Uses a certificate+key file already on the phone (one combined PEM, or call setCertificatePath/KeyPath).
+    Q_INVOKABLE bool useCombinedPemFile(const QString &path);
     Q_INVOKABLE void checkUsbSupport();
 
 signals:
@@ -100,6 +111,7 @@ private:
     void startTcp(const QString &host, quint16 port);
     enum class Transport { None, Tcp, Usb };
     void startSession(Transport transport);
+    bool writeCertFiles(const QByteArray &cert, const QByteArray &key); // key empty => cert is combined PEM
     void writeToHeadUnit(const coachman::Bytes &bytes);
     void closeHeadUnitLink();
     void endSession();
@@ -112,6 +124,7 @@ private:
     QTcpSocket *m_socket;
     VideoSource *m_video;
     UsbLink *m_usb;
+    QNetworkAccessManager *m_net = nullptr;
     Transport m_transport = Transport::None;
 
     std::unique_ptr<coachman::WirelessBootstrap> m_bootstrap;

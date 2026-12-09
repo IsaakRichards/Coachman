@@ -13,7 +13,11 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QUrl>
 #include <QStandardPaths>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QTcpSocket>
 #include <QTime>
 #include <QTimer>
@@ -41,7 +45,8 @@ Controller::Controller(QObject *parent)
       m_wifiJoiner(new WifiJoiner(this)),
       m_socket(new QTcpSocket(this)),
       m_video(new VideoSource(this)),
-      m_usb(new UsbLink(this))
+      m_usb(new UsbLink(this)),
+      m_net(new QNetworkAccessManager(this))
 {
     connect(m_bt, &BluetoothLink::connected, this, &Controller::onBluetoothConnected);
     connect(m_bt, &BluetoothLink::dataReceived, this, &Controller::onBluetoothData);
@@ -162,6 +167,130 @@ bool Controller::generateTestCertificate()
     if (!m_busy)
         setStatus(QStringLiteral("Ready"), false);
     return true;
+}
+
+QString Controller::certUrl() const
+{
+    return m_settings.value(QStringLiteral("certUrl")).toString();
+}
+
+QString Controller::keyUrl() const
+{
+    return m_settings.value(QStringLiteral("keyUrl")).toString();
+}
+
+void Controller::setCertUrl(const QString &url)
+{
+    m_settings.setValue(QStringLiteral("certUrl"), url);
+    emit settingsChanged();
+}
+
+void Controller::setKeyUrl(const QString &url)
+{
+    m_settings.setValue(QStringLiteral("keyUrl"), url);
+    emit settingsChanged();
+}
+
+bool Controller::writeCertFiles(const QByteArray &cert, const QByteArray &key)
+{
+    QDir().mkpath(dataDir());
+    const QString certFile = dataDir() + QStringLiteral("/loaded-cert.pem");
+    QFile c(certFile);
+    if (!c.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        log(QStringLiteral("Could not write the certificate file"));
+        return false;
+    }
+    c.write(cert);
+    c.close();
+
+    QString keyFile = certFile; // combined PEM: cert and key live in one file
+    if (!key.isEmpty()) {
+        keyFile = dataDir() + QStringLiteral("/loaded-key.pem");
+        QFile k(keyFile);
+        if (!k.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            log(QStringLiteral("Could not write the key file"));
+            return false;
+        }
+        k.write(key);
+        k.close();
+    }
+    QFile::setPermissions(keyFile, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    setCertificatePath(certFile);
+    setKeyPath(keyFile);
+    return true;
+}
+
+bool Controller::useCombinedPemFile(const QString &path)
+{
+    const QString p = path.startsWith(QStringLiteral("file://")) ? QUrl(path).toLocalFile() : path;
+    if (!QFileInfo(p).isReadable()) {
+        log(QStringLiteral("Cannot read %1").arg(p));
+        return false;
+    }
+    // Point both cert and key at the one file; OpenSSL reads each from it.
+    setCertificatePath(p);
+    setKeyPath(p);
+    if (haveCertificate()) {
+        log(QStringLiteral("Loaded certificate from %1").arg(p));
+        if (!m_busy)
+            setStatus(QStringLiteral("Ready"), false);
+        return true;
+    }
+    log(QStringLiteral("That file is not readable as a certificate"));
+    return false;
+}
+
+void Controller::downloadCertificate(const QString &certUrlIn, const QString &keyUrlIn)
+{
+    const QString certUrlStr = certUrlIn.trimmed();
+    const QString keyUrlStr = keyUrlIn.trimmed();
+    if (certUrlStr.isEmpty()) {
+        log(QStringLiteral("Enter a certificate URL first"));
+        return;
+    }
+    setCertUrl(certUrlStr);
+    setKeyUrl(keyUrlStr);
+    log(QStringLiteral("Downloading certificate from %1").arg(certUrlStr));
+
+    QNetworkRequest req((QUrl(certUrlStr)));
+    req.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
+    QNetworkReply *certReply = m_net->get(req);
+    connect(certReply, &QNetworkReply::finished, this, [this, certReply, keyUrlStr] {
+        certReply->deleteLater();
+        if (certReply->error() != QNetworkReply::NoError) {
+            log(QStringLiteral("Certificate download failed: ") + certReply->errorString());
+            return;
+        }
+        const QByteArray cert = certReply->readAll();
+        if (keyUrlStr.isEmpty()) {
+            if (writeCertFiles(cert, QByteArray()) && haveCertificate()) {
+                log(QStringLiteral("Certificate loaded. Fingerprint checks happen when you connect."));
+                if (!m_busy)
+                    setStatus(QStringLiteral("Ready"), false);
+            } else {
+                log(QStringLiteral("The downloaded file is not a usable certificate + key"));
+            }
+            return;
+        }
+        log(QStringLiteral("Downloading key from %1").arg(keyUrlStr));
+        QNetworkRequest kreq((QUrl(keyUrlStr)));
+        kreq.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
+        QNetworkReply *keyReply = m_net->get(kreq);
+        connect(keyReply, &QNetworkReply::finished, this, [this, keyReply, cert] {
+            keyReply->deleteLater();
+            if (keyReply->error() != QNetworkReply::NoError) {
+                log(QStringLiteral("Key download failed: ") + keyReply->errorString());
+                return;
+            }
+            if (writeCertFiles(cert, keyReply->readAll()) && haveCertificate()) {
+                log(QStringLiteral("Certificate and key loaded."));
+                if (!m_busy)
+                    setStatus(QStringLiteral("Ready"), false);
+            } else {
+                log(QStringLiteral("Downloaded files are not a usable certificate + key"));
+            }
+        });
+    });
 }
 
 QVariantList Controller::pairedDevices() const

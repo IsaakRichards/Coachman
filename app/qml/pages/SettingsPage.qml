@@ -48,6 +48,39 @@ Page {
                 onClicked: coachman.generateTestCertificate()
             }
 
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * Theme.horizontalPageMargin
+                wrapMode: Text.Wrap
+                color: Theme.secondaryHighlightColor
+                font.pixelSize: Theme.fontSizeExtraSmall
+                text: "Or load a certificate from a URL. A community certificate works on older head units; most cars from about 2020 on reject it and need one the car already trusts."
+            }
+            TextField {
+                id: certUrlField
+                width: parent.width
+                label: "Certificate URL"
+                text: coachman.certUrl
+                placeholderText: "https://…/cert.pem"
+                inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+                EnterKey.iconSource: "image://theme/icon-m-enter-next"
+                EnterKey.onClicked: keyUrlField.focus = true
+            }
+            TextField {
+                id: keyUrlField
+                width: parent.width
+                label: "Private key URL (leave blank if the file above holds both)"
+                text: coachman.keyUrl
+                placeholderText: "https://…/key.pem"
+                inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+            }
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "Download and use"
+                enabled: certUrlField.text.length > 0
+                onClicked: coachman.downloadCertificate(certUrlField.text, keyUrlField.text)
+            }
+
             SectionHeader { text: "Wired (USB)" }
             ComboBox {
                 label: "Show up to the car as"
