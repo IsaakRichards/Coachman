@@ -31,12 +31,6 @@ QByteArray readFile(const QString &path)
     QFile f(path);
     return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
 }
-
-Bytes toBytes(const QByteArray &a)
-{
-    return Bytes(reinterpret_cast<const uint8_t *>(a.constData()),
-                 reinterpret_cast<const uint8_t *>(a.constData()) + a.size());
-}
 } // namespace
 
 Controller::Controller(QObject *parent)
