@@ -8,6 +8,7 @@
 
 #include "coachman/Bytes.h"
 
+#include <ctime>
 #include <string>
 
 typedef struct ssl_ctx_st SSL_CTX;
@@ -52,6 +53,15 @@ private:
     BIO *m_out = nullptr; // TLS -> network
     bool m_established = false;
 };
+
+// Loads a PEM certificate chain and matching private key from disk.
+bool loadCertificateFiles(const std::string &certPath, const std::string &keyPath,
+                          std::string &certPem, std::string &keyPem, std::string &error);
+
+// Validates that certPem and keyPem parse and match, and extracts the leaf
+// certificate's notAfter expiration timestamp (UTC).
+bool validateCertificatePair(const std::string &certPem, const std::string &keyPem,
+                             std::time_t &notAfterUtc, std::string &error);
 
 // Generates an RSA-2048 self-signed certificate. Fine for the test head unit and
 // for trying head units that do not check the issuer; real cars need a
