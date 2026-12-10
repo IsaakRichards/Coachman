@@ -10,7 +10,10 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include <ctime>
+#include <fstream>
 #include <memory>
+#include <sstream>
 
 namespace coachman {
 
@@ -37,6 +40,27 @@ std::string bioToString(BIO *bio)
     char *data = nullptr;
     const long len = BIO_get_mem_data(bio, &data);
     return std::string(data, size_t(len));
+}
+
+bool readFileToString(const std::string &path, std::string &out, std::string &error)
+{
+    std::ifstream in(path, std::ios::in | std::ios::binary);
+    if (!in) {
+        error = "could not open file: " + path;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (in.bad()) {
+        error = "failed reading file: " + path;
+        return false;
+    }
+    out = ss.str();
+    if (out.empty()) {
+        error = "file is empty: " + path;
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -86,7 +110,10 @@ bool TlsEngine::init(Role role, const std::string &certPem, const std::string &k
     SSL_CTX_set_max_proto_version(m_ctx, TLS1_2_VERSION);
 
     if (!certPem.empty()) {
-        std::unique_ptr<BIO, decltype(&BIO_free)> cb(BIO_new_mem_buf(certPem.data(), int(certPem.size())), BIO_free);
+        std::unique_ptr<BIO, decltype(&BIO_free)> cb(
+            BIO_new_mem_buf(certPem.data(), int(certPem.size())), BIO_free);
+
+        // Load leaf certificate
         X509 *cert = PEM_read_bio_X509(cb.get(), nullptr, nullptr, nullptr);
         if (!cert) {
             error = "could not read the certificate PEM: " + lastOpenSslError();
@@ -101,7 +128,30 @@ bool TlsEngine::init(Role role, const std::string &certPem, const std::string &k
             return false;
         }
 
-        std::unique_ptr<BIO, decltype(&BIO_free)> kb(BIO_new_mem_buf(keyPem.data(), int(keyPem.size())), BIO_free);
+        // Load any remaining intermediate/root certificates in the PEM chain
+        while (X509 *ca = PEM_read_bio_X509(cb.get(), nullptr, nullptr, nullptr)) {
+            if (SSL_CTX_add_extra_chain_cert(m_ctx, ca) != 1) {
+                X509_free(ca);
+                error = "could not add intermediate certificate to chain: " + lastOpenSslError();
+                cleanup();
+                return false;
+            }
+            // Note: SSL_CTX_add_extra_chain_cert takes ownership of `ca` on success.
+        }
+
+        // Reaching EOF on the PEM BIO sets PEM_R_NO_START_LINE; clear it if expected.
+        const unsigned long lastErr = ERR_peek_last_error();
+        if (ERR_GET_LIB(lastErr) == ERR_LIB_PEM && ERR_GET_REASON(lastErr) == PEM_R_NO_START_LINE) {
+            ERR_clear_error();
+        } else if (lastErr != 0) {
+            error = "error parsing certificate chain: " + lastOpenSslError();
+            cleanup();
+            return false;
+        }
+
+        // Load private key
+        std::unique_ptr<BIO, decltype(&BIO_free)> kb(
+            BIO_new_mem_buf(keyPem.data(), int(keyPem.size())), BIO_free);
         EVP_PKEY *key = PEM_read_bio_PrivateKey(kb.get(), nullptr, nullptr, nullptr);
         if (!key) {
             error = "could not read the private key PEM: " + lastOpenSslError();
@@ -248,6 +298,57 @@ std::string TlsEngine::peerSubject() const
     X509_NAME_print_ex(bio.get(), X509_get_subject_name(cert), 0, XN_FLAG_ONELINE);
     X509_free(cert);
     return bioToString(bio.get());
+}
+
+bool loadCertificateFiles(const std::string &certPath, const std::string &keyPath,
+                          std::string &certPem, std::string &keyPem, std::string &error)
+{
+    std::string c, k;
+    if (!readFileToString(certPath, c, error))
+        return false;
+    if (!readFileToString(keyPath, k, error))
+        return false;
+    certPem = std::move(c);
+    keyPem = std::move(k);
+    return true;
+}
+
+bool validateCertificatePair(const std::string &certPem, const std::string &keyPem,
+                             std::time_t &notAfterUtc, std::string &error)
+{
+    ERR_clear_error();
+
+    std::unique_ptr<BIO, decltype(&BIO_free)> cb(
+        BIO_new_mem_buf(certPem.data(), int(certPem.size())), BIO_free);
+    std::unique_ptr<X509, decltype(&X509_free)> cert(
+        PEM_read_bio_X509(cb.get(), nullptr, nullptr, nullptr), X509_free);
+    if (!cert) {
+        error = "invalid certificate PEM: " + TlsEngine::lastOpenSslError();
+        return false;
+    }
+
+    std::unique_ptr<BIO, decltype(&BIO_free)> kb(
+        BIO_new_mem_buf(keyPem.data(), int(keyPem.size())), BIO_free);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        PEM_read_bio_PrivateKey(kb.get(), nullptr, nullptr, nullptr), EVP_PKEY_free);
+    if (!key) {
+        error = "invalid private key PEM: " + TlsEngine::lastOpenSslError();
+        return false;
+    }
+
+    if (X509_check_private_key(cert.get(), key.get()) != 1) {
+        error = "certificate and private key do not match: " + TlsEngine::lastOpenSslError();
+        return false;
+    }
+
+    const ASN1_TIME *notAfter = X509_get0_notAfter(cert.get());
+    std::tm tmUtc{};
+    if (!notAfter || ASN1_TIME_to_tm(notAfter, &tmUtc) != 1) {
+        error = "could not parse certificate expiration time";
+        return false;
+    }
+    notAfterUtc = timegm(&tmUtc);
+    return true;
 }
 
 bool generateSelfSignedCertificate(const std::string &commonName, std::string &certPem,
