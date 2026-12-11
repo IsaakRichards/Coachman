@@ -36,6 +36,10 @@ class Controller : public QObject
     Q_PROPERTY(QString certificatePath READ certificatePath WRITE setCertificatePath NOTIFY settingsChanged)
     Q_PROPERTY(QString keyPath READ keyPath WRITE setKeyPath NOTIFY settingsChanged)
     Q_PROPERTY(bool haveCertificate READ haveCertificate NOTIFY settingsChanged)
+    // The certificate and key parse, match and have not expired.
+    Q_PROPERTY(bool certificateValid READ certificateValid NOTIFY settingsChanged)
+    // One line for Settings: "Valid — expires …", "Expired on …", or what is wrong.
+    Q_PROPERTY(QString certificateInfo READ certificateInfo NOTIFY settingsChanged)
     Q_PROPERTY(QString certUrl READ certUrl WRITE setCertUrl NOTIFY settingsChanged)
     Q_PROPERTY(QString keyUrl READ keyUrl WRITE setKeyUrl NOTIFY settingsChanged)
     Q_PROPERTY(bool wiredEnabled READ wiredEnabled WRITE setWiredEnabled NOTIFY settingsChanged)
@@ -60,6 +64,8 @@ public:
     void setCertificatePath(const QString &path);
     void setKeyPath(const QString &path);
     bool haveCertificate() const;
+    bool certificateValid() const;
+    QString certificateInfo() const;
     QString certUrl() const;
     QString keyUrl() const;
     void setCertUrl(const QString &url);
@@ -111,6 +117,8 @@ private:
     void startTcp(const QString &host, quint16 port);
     enum class Transport { None, Tcp, Usb };
     void startSession(Transport transport);
+    // Loads the configured files and checks them; fills info with a one-line summary.
+    bool checkCertificate(QString *info) const;
     bool writeCertFiles(const QByteArray &cert, const QByteArray &key); // key empty => cert is combined PEM
     void writeToHeadUnit(const coachman::Bytes &bytes);
     void closeHeadUnitLink();

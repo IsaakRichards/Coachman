@@ -10,6 +10,7 @@
 #include "coachman/H264.h"
 #include "coachman/Tls.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -143,6 +144,54 @@ bool Controller::haveCertificate() const
     return QFileInfo(certificatePath()).isReadable() && QFileInfo(keyPath()).isReadable();
 }
 
+bool Controller::checkCertificate(QString *info) const
+{
+    if (!haveCertificate()) {
+        if (info)
+            *info = QStringLiteral("Files not found");
+        return false;
+    }
+    std::string certPem, keyPem, err;
+    if (!coachman::loadCertificateFiles(QFile::encodeName(certificatePath()).toStdString(),
+                                        QFile::encodeName(keyPath()).toStdString(), certPem, keyPem, err)) {
+        if (info)
+            *info = QStringLiteral("Cannot read: ") + QString::fromStdString(err);
+        return false;
+    }
+    std::time_t notAfter = 0;
+    if (!coachman::validateCertificatePair(certPem, keyPem, notAfter, err)) {
+        if (info)
+            *info = QStringLiteral("Not usable: ") + QString::fromStdString(err);
+        return false;
+    }
+    const QDateTime expiry = QDateTime::fromMSecsSinceEpoch(qint64(notAfter) * 1000, Qt::UTC);
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QString when = expiry.toLocalTime().toString(QStringLiteral("d MMM yyyy"));
+    if (expiry <= now) {
+        if (info)
+            *info = QStringLiteral("Expired on %1").arg(when);
+        return false;
+    }
+    if (info) {
+        const qint64 days = now.daysTo(expiry);
+        *info = days < 30 ? QStringLiteral("Valid, but expires soon: %1 (%2 days)").arg(when).arg(days)
+                          : QStringLiteral("Valid — expires %1").arg(when);
+    }
+    return true;
+}
+
+bool Controller::certificateValid() const
+{
+    return checkCertificate(nullptr);
+}
+
+QString Controller::certificateInfo() const
+{
+    QString info;
+    checkCertificate(&info);
+    return info;
+}
+
 bool Controller::generateTestCertificate()
 {
     std::string cert, key, err;
@@ -230,13 +279,14 @@ bool Controller::useCombinedPemFile(const QString &path)
     // Point both cert and key at the one file; OpenSSL reads each from it.
     setCertificatePath(p);
     setKeyPath(p);
-    if (haveCertificate()) {
-        log(QStringLiteral("Loaded certificate from %1").arg(p));
+    QString info;
+    if (checkCertificate(&info)) {
+        log(QStringLiteral("Loaded certificate from %1 (%2)").arg(p, info));
         if (!m_busy)
             setStatus(QStringLiteral("Ready"), false);
         return true;
     }
-    log(QStringLiteral("That file is not readable as a certificate"));
+    log(QStringLiteral("That file is not a usable certificate + key: ") + info);
     return false;
 }
 
@@ -263,12 +313,13 @@ void Controller::downloadCertificate(const QString &certUrlIn, const QString &ke
         }
         const QByteArray cert = certReply->readAll();
         if (keyUrlStr.isEmpty()) {
-            if (writeCertFiles(cert, QByteArray()) && haveCertificate()) {
-                log(QStringLiteral("Certificate loaded. Fingerprint checks happen when you connect."));
+            QString info;
+            if (writeCertFiles(cert, QByteArray()) && checkCertificate(&info)) {
+                log(QStringLiteral("Certificate loaded (%1). Fingerprint checks happen when you connect.").arg(info));
                 if (!m_busy)
                     setStatus(QStringLiteral("Ready"), false);
             } else {
-                log(QStringLiteral("The downloaded file is not a usable certificate + key"));
+                log(QStringLiteral("The downloaded file is not a usable certificate + key: ") + info);
             }
             return;
         }
@@ -282,12 +333,13 @@ void Controller::downloadCertificate(const QString &certUrlIn, const QString &ke
                 log(QStringLiteral("Key download failed: ") + keyReply->errorString());
                 return;
             }
-            if (writeCertFiles(cert, keyReply->readAll()) && haveCertificate()) {
-                log(QStringLiteral("Certificate and key loaded."));
+            QString info;
+            if (writeCertFiles(cert, keyReply->readAll()) && checkCertificate(&info)) {
+                log(QStringLiteral("Certificate and key loaded (%1).").arg(info));
                 if (!m_busy)
                     setStatus(QStringLiteral("Ready"), false);
             } else {
-                log(QStringLiteral("Downloaded files are not a usable certificate + key"));
+                log(QStringLiteral("Downloaded files are not a usable certificate + key: ") + info);
             }
         });
     });
@@ -410,6 +462,9 @@ void Controller::closeHeadUnitLink()
 void Controller::startSession(Transport transport)
 {
     m_transport = transport;
+    QString certInfo;
+    if (!checkCertificate(&certInfo))
+        log(QStringLiteral("Warning: phone certificate problem (%1); the car will likely refuse it").arg(certInfo));
     PhoneSession::Config cfg;
     cfg.certPem = readFile(certificatePath()).toStdString();
     cfg.keyPem = readFile(keyPath()).toStdString();

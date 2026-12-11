@@ -105,7 +105,7 @@ unit; real cars will most likely refuse it, and the log then says *"the head uni
 rejected the phone certificate"*. Getting past that on a given car is the open question
 for this project, so test that before building anything else on top.
 
-The head unit's own certificate fingerprint is shown in Settings after each connection.
+Settings checks the phone certificate as soon as it is loaded: that the certificate and key match, any intermediate certificates in the PEM parse, and when it expires (with a warning in the last 30 days). The full chain in the PEM is sent to the car. The head unit's own certificate fingerprint is shown in Settings after each connection.
 
 ## Try it on a PC, without a car
 

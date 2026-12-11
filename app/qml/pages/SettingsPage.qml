@@ -38,8 +38,10 @@ Page {
             }
             Label {
                 x: Theme.horizontalPageMargin
-                text: coachman.haveCertificate ? "Certificate and key found" : "Files not found"
-                color: coachman.haveCertificate ? Theme.highlightColor : Theme.errorColor
+                width: parent.width - 2 * Theme.horizontalPageMargin
+                wrapMode: Text.Wrap
+                text: coachman.certificateInfo
+                color: coachman.certificateValid ? Theme.highlightColor : Theme.errorColor
                 font.pixelSize: Theme.fontSizeSmall
             }
             Button {

@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -282,6 +283,91 @@ TEST(tls_rejects_mismatched_key)
     std::string err;
     CHECK(!e.init(TlsEngine::Role::Server, certs().phoneCert, certs().huKey, err));
     CHECK(!err.empty());
+}
+
+TEST(tls_loads_certificate_chain)
+{
+    // A leaf followed by another certificate, as a chain PEM would carry it.
+    const std::string chain = certs().phoneCert + certs().huCert;
+    TlsEngine server, client;
+    std::string err;
+    CHECK(server.init(TlsEngine::Role::Server, chain, certs().phoneKey, err));
+    CHECK(client.init(TlsEngine::Role::Client, certs().huCert, certs().huKey, err));
+
+    // A combined PEM (chain + key in one blob) works for both arguments.
+    const std::string combined = chain + certs().phoneKey;
+    TlsEngine both;
+    CHECK(both.init(TlsEngine::Role::Server, combined, combined, err));
+
+    // A corrupt second certificate is reported, not silently ignored.
+    std::string broken = certs().phoneCert + certs().huCert;
+    const size_t mid = certs().phoneCert.size() + certs().huCert.size() / 2;
+    broken[mid] = broken[mid] == 'A' ? 'B' : 'A';
+    broken.insert(mid, "!!");
+    TlsEngine bad;
+    err.clear();
+    CHECK(!bad.init(TlsEngine::Role::Server, broken, certs().phoneKey, err));
+    CHECK(!err.empty());
+}
+
+TEST(certificate_pair_validation)
+{
+    std::time_t notAfter = 0;
+    std::string err;
+    CHECK(validateCertificatePair(certs().phoneCert, certs().phoneKey, notAfter, err));
+    CHECK(notAfter > std::time(nullptr));
+
+    const std::string combined = certs().phoneCert + certs().phoneKey;
+    CHECK(validateCertificatePair(combined, combined, notAfter, err));
+
+    err.clear();
+    CHECK(!validateCertificatePair(certs().phoneCert, certs().huKey, notAfter, err));
+    CHECK(err.find("do not match") != std::string::npos);
+
+    err.clear();
+    CHECK(!validateCertificatePair("not a pem", certs().phoneKey, notAfter, err));
+    CHECK(!err.empty());
+
+    err.clear();
+    CHECK(!validateCertificatePair(certs().phoneCert, "", notAfter, err));
+    CHECK(!err.empty());
+}
+
+TEST(certificate_files_load_from_disk)
+{
+    char dir[] = "/tmp/coachman-certs-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string certPath = std::string(dir) + "/cert.pem";
+    const std::string keyPath = std::string(dir) + "/key.pem";
+    const std::string emptyPath = std::string(dir) + "/empty.pem";
+    auto write = [](const std::string &path, const std::string &data) {
+        FILE *f = std::fopen(path.c_str(), "wb");
+        if (!f)
+            return false;
+        const bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+        return std::fclose(f) == 0 && ok;
+    };
+    CHECK(write(certPath, certs().phoneCert));
+    CHECK(write(keyPath, certs().phoneKey));
+    CHECK(write(emptyPath, ""));
+
+    std::string certPem, keyPem, err;
+    CHECK(loadCertificateFiles(certPath, keyPath, certPem, keyPem, err));
+    CHECK(certPem == certs().phoneCert);
+    CHECK(keyPem == certs().phoneKey);
+
+    err.clear();
+    CHECK(!loadCertificateFiles(std::string(dir) + "/missing.pem", keyPath, certPem, keyPem, err));
+    CHECK(err.find("could not open") != std::string::npos);
+
+    err.clear();
+    CHECK(!loadCertificateFiles(certPath, emptyPath, certPem, keyPem, err));
+    CHECK(err.find("empty") != std::string::npos);
+
+    ::unlink(certPath.c_str());
+    ::unlink(keyPath.c_str());
+    ::unlink(emptyPath.c_str());
+    ::rmdir(dir);
 }
 
 TEST(h264_split_access_unit)
