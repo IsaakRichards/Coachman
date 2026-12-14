@@ -184,9 +184,8 @@ rpm/         package spec
 Protocol knowledge comes from these open-source projects:
 [aasdk](https://github.com/f1xpl/aasdk) (GPL-3.0; message IDs and field numbers),
 [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs) (wireless bootstrap) and
-[AARE](https://github.com/prototux/AARE) (phone-side roles). The idea came from
-[Gearslip](https://github.com/twinksoftware/Gearslip), an Android app that does this
-for de-Googled Android phones. No code is copied from it.
+[AARE](https://github.com/prototux/AARE) (phone-side roles). No code is copied from
+any of them.
 
 Not affiliated with Google. Android Auto is a trademark of Google LLC.
 
