@@ -59,9 +59,22 @@ endif()
 # The voice for directions: tools/fetch-flite.sh gets its source. The app needs it.
 if(EXISTS ${CMAKE_SOURCE_DIR}/third_party/flite/src)
     include(cmake/flite.cmake)
-    add_library(coachman-voice STATIC voice/Voice.cpp)
+    set(VOICE_SOURCES voice/Voice.cpp)
+    set(HAVE_PIPER OFF)
+    if(EXISTS ${CMAKE_SOURCE_DIR}/third_party/piper/lib)
+        set(HAVE_PIPER ON)
+        list(APPEND VOICE_SOURCES voice/Piper.cpp)
+    endif()
+    add_library(coachman-voice STATIC ${VOICE_SOURCES})
     target_include_directories(coachman-voice PUBLIC voice)
     target_link_libraries(coachman-voice PUBLIC coachman-core PRIVATE coachman-flite)
+    if(HAVE_PIPER)
+        include(cmake/piper.cmake)
+        target_compile_definitions(coachman-voice PRIVATE COACHMAN_PIPER
+            PIPER_DIR="/usr/share/harbour-coachman/piper")
+        target_include_directories(coachman-voice PRIVATE ${PIPER}/include)
+        target_link_libraries(coachman-voice PUBLIC ${PIPER_SO})
+    endif()
     set_target_properties(coachman-voice PROPERTIES POSITION_INDEPENDENT_CODE ON)
 elseif(COACHMAN_BUILD_APP)
     message(FATAL_ERROR "Run tools/fetch-flite.sh first: the app needs the voice")
@@ -72,8 +85,8 @@ find_package(Qt5 QUIET COMPONENTS Core Gui Network DBus)
 if(Qt5_FOUND)
     add_library(coachman-map STATIC map/Route.cpp map/VectorTile.cpp map/GroundPainter.cpp
                 map/TileStore.cpp map/TileStore.h map/MapView.cpp map/MapView.h map/Navigator.cpp map/Navigator.h
-                map/Guidance.cpp map/Guidance.h map/VoiceQuery.cpp
-                map/Task.h)
+                map/Guidance.cpp map/Guidance.h map/VoiceQuery.cpp map/GoogleTraffic.cpp map/GoogleTraffic.h
+                map/Cameras.cpp map/Cameras.h map/Task.h)
     target_include_directories(coachman-map PUBLIC map)
     target_link_libraries(coachman-map PUBLIC coachman-core Qt5::Core Qt5::Gui Qt5::Network)
     set_target_properties(coachman-map PROPERTIES AUTOMOC ON POSITION_INDEPENDENT_CODE ON)
@@ -91,7 +104,9 @@ endif()
 
 if(COACHMAN_BUILD_USBD)
     add_executable(coachman-usbd tools/usbd/main.cpp)
-    target_link_libraries(coachman-usbd PRIVATE coachman-core coachman-relay)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3) # read the contacts database
+    target_link_libraries(coachman-usbd PRIVATE coachman-core coachman-relay PkgConfig::SQLITE)
     install(TARGETS coachman-usbd RUNTIME DESTINATION libexec/harbour-coachman)
 endif()
 

@@ -99,7 +99,7 @@ jobs:
       - name: Free disk space for the SDK image
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Fetch the H.264 encoder and the voice
-        run: tools/fetch-openh264.sh && tools/fetch-flite.sh
+        run: tools/fetch-openh264.sh && tools/fetch-flite.sh && tools/fetch-piper.sh ${{ matrix.arch }}
       - name: Build RPM in the Sailfish SDK
         # The coderus/sailfishos-platform-sdk image carries the Sailfish build targets (mb2).
         env:

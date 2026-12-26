@@ -8,6 +8,7 @@
 
 #include "Navigator.h"
 
+#include <QColor>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QObject>
@@ -41,20 +42,23 @@ class CarScreen : public QObject
 {
     Q_OBJECT
 public:
-    enum class Page { Home, Maps, Places, Keyboard, Results, Plan, Music, Voice };
+    enum class Page { Home, Maps, Places, Keyboard, Results, Plan, Music, Voice, Phone };
     enum class Voice { Idle, Starting, Listening, Thinking };
+    enum class Call { None, Incoming, Dialing, Active };
     enum class Touch { Down, Move, Up, Cancel };
     enum Button {
-        None, NavHome, NavMaps, NavMusic, OpenMusic, Previous, PlayPause, Next,
+        None, NavHome, NavMaps, NavMusic, NavPhone, OpenMusic, Previous, PlayPause, Next,
         ZoomIn, ZoomOut, Recenter, Overview, Mute, WhereTo, EndRoute, OpenMap, Back,
         SearchField, Erase, Space, DoSearch, MoreUp, MoreDown, StartRoute, SwitchPlan,
-        Speak,
+        Speak, Answer, Reject, HangUp, MuteMic, PadErase, PadCall, TabKeys, TabPad, Space2,
         // Each of these counts on from the first.
         Category0,
         Place0 = Category0 + 10,
         Result0 = Place0 + 10,
         Option0 = Result0 + 10,
-        Key0 = Option0 + 10
+        Key0 = Option0 + 10,
+        Fav0 = Key0 + 40,  // the Phone list rows (favourites, or search matches)
+        Pad0 = Fav0 + 10   // the twelve dial-pad keys: 1-9 * 0 #
     };
 
     explicit CarScreen(QObject *parent = nullptr);
@@ -67,6 +71,21 @@ public:
     void setNavigator(Navigator *navigator); // without one there is no map
     void setMenuAtBottom(bool on); // instead of on the left
     void setMapOnHome(bool on);    // beside the music; or else a large clock and the music
+    // The accent colour (buttons, highlights). Follows the phone's ambience; the dark
+    // background stays, for readability while driving. Empty resets to the default brass.
+    void setAccent(const QColor &c);
+    QColor accent() const { return m_accent; }
+    // A phone call: shows an interrupting overlay (incoming: answer/decline; active: hang
+    // up/mute) over whatever is on screen. Call::None hides it.
+    void setCall(Call state, const QString &name, const QString &number, bool muted);
+    void setCallSeconds(int s);
+    struct Contact
+    {
+        QString name;
+        QString number;
+    };
+    void setFavorites(const QVector<Contact> &favorites);     // the Phone list when nothing is typed
+    void setContactMatches(const QVector<Contact> &matches);  // the Phone list while searching/dialling
 
     // The search by voice: what it is doing, its outcome, and how loud the speaker is (0…1).
     void setVoice(Voice voice);
@@ -92,6 +111,13 @@ signals:
     void voiceStart();
     void voiceFinish(); // the driver is done speaking
     void voiceCancel();
+    void answerCall();
+    void rejectCall();
+    void hangUpCall();
+    void toggleCallMute();
+    void phoneOpened();              // the Phone page was opened: refresh the favourites
+    void dialQueryChanged(const QString &query); // the dial-pad input changed: find matching contacts
+    void dialNumber(const QString &number);
 
 private:
     struct Hit
@@ -121,6 +147,9 @@ private:
     void paintRow(QPainter &p, const QRectF &r, bool pressed, const QColor &dot, const QString &name,
                   const QString &detail, const QString &right);
     void paintVoice(QPainter &p);
+    void paintCall(QPainter &p);
+    void paintPhone(QPainter &p);
+    const QVector<Contact> &phoneList() const { return m_dial.isEmpty() ? m_favorites : m_matches; }
     void paintMicrophone(QPainter &p, const QPointF &c, qreal size, const QColor &color);
     void paintSpeak(QPainter &p, const QColor &fill);
     void paintLoupe(QPainter &p, const QPointF &c, const QColor &color);
@@ -178,4 +207,13 @@ private:
     bool m_voiceFailed = false;
     void speakPressed();
     QPointF m_panFrom;
+    QColor m_accent{0xf2, 0xb5, 0x44}; // brass by default; the phone's ambience may replace it
+    Call m_call = Call::None;
+    QString m_callName, m_callNumber;
+    bool m_callMuted = false;
+    int m_callSeconds = 0;
+    QVector<Contact> m_favorites;
+    QVector<Contact> m_matches; // contacts matching the typed query
+    QString m_dial;             // the number/name typed on the Phone page
+    bool m_phoneKeyboard = true; // Phone page tab: true = letter keyboard (search), false = dial pad
 };

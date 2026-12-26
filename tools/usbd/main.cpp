@@ -13,6 +13,7 @@
 //                              hold (after this session, ignore the car until it is
 //                              unplugged) | resume
 //                              wifi-on | wifi-join <connman service> <hex passphrase>
+//                              contacts (stream the user's contacts: see sendContacts)
 //                            replies/events:
 //                              state <idle|waiting|connected|error|stopped> <detail>
 //                              log <text>
@@ -38,6 +39,8 @@
 #include "coachman/Aoa.h"
 
 #include <grp.h>
+#include <pwd.h>
+#include <sqlite3.h>
 #include <linux/usb/functionfs.h>
 #include <poll.h>
 #include <signal.h>
@@ -232,6 +235,8 @@ private:
     void stopBackend();
     void watchPort();
     void wifiJoin(const std::string &args);
+    void netFix(const std::string &ipArg);
+    void sendContacts();
     void pollWifi();
     bool makeGadget(uint16_t vendor, uint16_t product, const char *type, std::string &error);
     void handleEp0();
@@ -719,6 +724,10 @@ void Daemon::handleControl(const std::string &line)
             connmanResult(pid, out);
     } else if (line.rfind("wifi-join ", 0) == 0) {
         wifiJoin(line.substr(10));
+    } else if (line.rfind("netfix ", 0) == 0) {
+        netFix(line.substr(7));
+    } else if (line == "contacts") {
+        sendContacts();
     } else {
         send("log unknown command: " + line.substr(0, line.find(' ')));
     }
@@ -764,6 +773,202 @@ void Daemon::wifiJoin(const std::string &args)
                              path, "net.connman.Service.Connect"}, &m_wifiOut);
     if (m_wifiPid <= 0)
         send("wifi error could not start dbus-send");
+}
+
+// Wireless Android Auto joins the car's Wi-Fi, which has no internet of its own but is
+// made the default route, so the phone loses the internet (mobile data goes idle). Keep
+// the internet on mobile data by dropping the car's default route; the head unit stays
+// reachable over the on-link subnet route. Only removes it when a mobile-data default is
+// there to take over, so we never leave the phone with no route at all. Also logs the
+// routing/DNS state so a stack that behaves differently can be diagnosed from the log.
+void Daemon::netFix(const std::string &ipArg)
+{
+    std::string ip; // trust nothing from the socket: digits and dots only
+    for (char c : ipArg)
+        if (std::isdigit(static_cast<unsigned char>(c)) || c == '.')
+            ip.push_back(c);
+    if (ip.size() < 7 || ip.size() > 15) {
+        send("log netfix: bad head-unit address");
+        return;
+    }
+    const std::string dev = shell("ip route get " + ip + " | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | head -n1");
+    if (dev.empty()) {
+        log("netfix: no route to the car (" + ip + ") yet");
+        return;
+    }
+    const std::string defaults = shell("ip -o route show default");
+    log("netfix: car " + ip + " is on " + dev);
+    log("netfix: default routes: " + (defaults.empty() ? std::string("(none)") : defaults));
+    log("netfix: DNS: " + shell("cat /etc/resolv.conf | tr '\\n' ' '"));
+    bool other = false; // a default route over something other than the car's Wi-Fi
+    for (size_t a = 0; a < defaults.size();) {
+        const size_t b = defaults.find('\n', a);
+        const std::string ln = defaults.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        if (!ln.empty() && ln.find(" dev " + dev) == std::string::npos)
+            other = true;
+        if (b == std::string::npos)
+            break;
+        a = b + 1;
+    }
+    if (!other) {
+        log("netfix: the car's Wi-Fi is the only default route; mobile data has no default installed. "
+            "Dropping it would leave no internet at all, so leaving it be — that missing mobile-data "
+            "route is the real cause, to fix next.");
+        return;
+    }
+    log("netfix: dropping the car's default route so the internet stays on mobile data");
+    shell("ip route del default dev " + dev);
+    log("netfix: default routes after: " + shell("ip -o route show default"));
+}
+
+// Reads the user's contacts from qtcontacts-sqlite and streams favourites and numbers to
+// the app, one "contact <0|1 favourite> <0|1 primary> <number> <name>" line each (primary
+// marks the one number per contact to show in the favourites list). The app itself cannot
+// reach the privileged database; as root we can. We open it read-write but query_only so
+// SQLite reads the live write-ahead log — immutable/read-only would skip the WAL and miss
+// any contacts not yet checkpointed into the main file. Modern Sailfish splits names,
+// numbers and favourites into their own tables (Names/PhoneNumbers/DisplayLabels/Favorites);
+// older ones keep them as columns of Contacts. We detect which and log what we found, so the
+// in-app Diagnostics shows the real database, schema and count without a terminal.
+void Daemon::sendContacts()
+{
+    const passwd *pw = ::getpwuid(m_uid);
+    const std::string home = pw && pw->pw_dir ? pw->pw_dir : "/home/defaultuser";
+    // The privileged database is the real, aggregated phonebook; the non-privileged one
+    // beside it is usually an empty shadow. Try the privileged path first, then fall back.
+    const std::string candidates[] = {
+        home + "/.local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db",
+        home + "/.local/share/system/Contacts/qtcontacts-sqlite/contacts.db",
+    };
+    sqlite3 *h = nullptr;
+    std::string opened;
+    for (const std::string &db : candidates) {
+        if (sqlite3_open_v2(db.c_str(), &h, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK) {
+            opened = db;
+            break;
+        }
+        send(std::string("log contacts: cannot open ") + db + ": " + (h ? sqlite3_errmsg(h) : "open failed"));
+        if (h) {
+            sqlite3_close(h);
+            h = nullptr;
+        }
+    }
+    if (!h) {
+        send("contacts-end");
+        return;
+    }
+    send(std::string("log contacts: db ") + opened);
+    sqlite3_exec(h, "PRAGMA query_only=1;", nullptr, nullptr, nullptr);
+
+    // Detect the modern split-table schema by the presence of the Names table.
+    bool modern = false;
+    {
+        sqlite3_stmt *c = nullptr;
+        if (sqlite3_prepare_v2(h, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Names'",
+                               -1, &c, nullptr) == SQLITE_OK) {
+            modern = (sqlite3_step(c) == SQLITE_ROW);
+            sqlite3_finalize(c);
+        }
+    }
+    send(std::string("log contacts: schema ") + (modern ? "modern" : "legacy"));
+
+    // We read the real phoneNumber, never normalizedNumber: the latter is a shortened
+    // match key (it can drop leading digits), not a dialable number. subTypes and contactId
+    // let us group a contact's numbers and pick its primary (mobile) one. Ordered by contact.
+    const char *sqlModern =
+        "SELECT p.contactId, COALESCE(f.isFavorite,0), "
+        "COALESCE(NULLIF(d.displayLabel,''), "
+        "NULLIF(TRIM(COALESCE(n.firstName,'')||' '||COALESCE(n.lastName,'')),''), "
+        "p.phoneNumber), "
+        "p.phoneNumber, COALESCE(p.subTypes,'') "
+        "FROM PhoneNumbers p "
+        "LEFT JOIN DisplayLabels d ON d.contactId = p.contactId "
+        "LEFT JOIN Names n ON n.contactId = p.contactId "
+        "LEFT JOIN Favorites f ON f.contactId = p.contactId "
+        "WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber <> '' "
+        "ORDER BY p.contactId, p.detailId";
+    const char *sqlLegacy =
+        "SELECT c.contactId, c.isFavorite, "
+        "COALESCE(NULLIF(c.displayLabel,''), TRIM(COALESCE(c.firstName,'')||' '||COALESCE(c.lastName,''))), "
+        "p.phoneNumber, COALESCE(p.subTypes,'') "
+        "FROM Contacts c JOIN PhoneNumbers p ON p.contactId = c.contactId "
+        "WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber <> '' "
+        "ORDER BY c.contactId, p.detailId";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(h, modern ? sqlModern : sqlLegacy, -1, &st, nullptr) != SQLITE_OK) {
+        send(std::string("log contacts: query failed: ") + sqlite3_errmsg(h));
+        sqlite3_close(h);
+        send("contacts-end");
+        return;
+    }
+
+    // Turn a stored number into E.164: keep only digits and a leading +, map a 00 prefix to +,
+    // and give a bare nine-digit Czech number its +420 so the car dials it with the full code.
+    auto normalize = [](const std::string &raw) {
+        std::string t;
+        for (char ch : raw) {
+            if (std::isdigit(static_cast<unsigned char>(ch)))
+                t.push_back(ch);
+            else if (ch == '+' && t.empty())
+                t.push_back('+');
+        }
+        if (t.empty() || t[0] == '+')
+            return t;
+        if (t.rfind("00", 0) == 0)
+            return std::string("+") + t.substr(2);
+        if (t.size() == 9)
+            return std::string("+420") + t;
+        return t;
+    };
+
+    struct Row { std::string number, name; bool fav; bool mobile; };
+    std::vector<Row> group;
+    long long curId = -1;
+    int n = 0;
+    // Stream every number (so an incoming call matches a name from any of them), but mark one
+    // per contact as primary — the first with a Mobile subtype, else the first — for the
+    // favourites list, which shows a single number per contact.
+    auto flush = [&]() {
+        if (group.empty())
+            return;
+        size_t primary = 0;
+        for (size_t i = 0; i < group.size(); ++i)
+            if (group[i].mobile) { primary = i; break; }
+        for (size_t i = 0; i < group.size(); ++i) {
+            send("contact " + std::to_string(group[i].fav ? 1 : 0) + " "
+                 + std::to_string(i == primary ? 1 : 0) + " " + group[i].number + " " + group[i].name);
+            ++n;
+        }
+        group.clear();
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const long long id = sqlite3_column_int64(st, 0);
+        const int fav = sqlite3_column_int(st, 1);
+        const unsigned char *name = sqlite3_column_text(st, 2);
+        const unsigned char *num = sqlite3_column_text(st, 3);
+        const unsigned char *sub = sqlite3_column_text(st, 4);
+        std::string nm = name ? reinterpret_cast<const char *>(name) : "";
+        std::string number = normalize(num ? reinterpret_cast<const char *>(num) : "");
+        std::string sub_s = sub ? reinterpret_cast<const char *>(sub) : "";
+        for (char &ch : nm)
+            if (ch == '\n' || ch == '\r')
+                ch = ' ';
+        if (number.empty())
+            continue;
+        for (char &ch : sub_s)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool mobile = sub_s.find("mobile") != std::string::npos || sub_s.find("cell") != std::string::npos;
+        if (id != curId) {
+            flush();
+            curId = id;
+        }
+        group.push_back({number, nm, fav != 0, mobile});
+    }
+    flush();
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    send("log contacts: sent " + std::to_string(n) + " numbers");
+    send("contacts-end");
 }
 
 void Daemon::pollWifi()

@@ -236,7 +236,7 @@ static void testVoice(const QByteArray &osrm)
     QStringList said;
     for (double m = 0; m < r.metres() - 26; m += 12) {
         f.update(fromWorld(r.at(m)), 5, -1);
-        const QString text = g.update(f, 12, true);
+        const QString text = g.update(f, 12, true, true);
         if (!text.isEmpty()) {
             said << text;
             std::fprintf(stderr, "  %5.0f m: %s\n", m, qPrintable(text));

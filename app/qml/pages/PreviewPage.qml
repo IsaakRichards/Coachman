@@ -31,7 +31,7 @@ Page {
         wrapMode: Text.Wrap
         color: Theme.secondaryHighlightColor
         font.pixelSize: Theme.fontSizeSmall
-        text: coachman.streaming ? "The car shows this now." : "The car's screen. Touch it, or turn the phone for a larger one."
+        text: coachman.streaming ? qsTr("The car shows this now.") : qsTr("The car's screen. Touch it, or turn the phone for a larger one.")
     }
 
     TextSwitch {
@@ -40,8 +40,8 @@ Page {
             topMargin: Theme.paddingLarge
         }
         visible: page.isPortrait
-        text: "Demo drive"
-        description: "Follows a route by itself, with the voice, while you stand still."
+        text: qsTr("Demo drive")
+        description: qsTr("Follows a route by itself, with the voice, while you stand still.")
         checked: navigator.demo
         automaticCheck: false
         onClicked: navigator.demo = !navigator.demo

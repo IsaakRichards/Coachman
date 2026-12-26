@@ -12,7 +12,8 @@ class Guidance
 public:
     void start(const QString &destination, bool rerouted);
     // After the follower's update(). Returns what to say now; empty: nothing.
-    QString update(const RouteFollower &follower, double metresPerSecond, bool miles);
+    // sayStreets false: speak the manoeuvre only ("Turn left"), not the road name.
+    QString update(const RouteFollower &follower, double metresPerSecond, bool miles, bool sayStreets);
 
     static QString spokenDistance(double metres, bool miles);
     static QString spokenRoad(const QString &road); // "US 90" reads as "U S 90"

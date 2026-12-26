@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Navigator.h"
 
+#include "Cameras.h"
+#include "GoogleTraffic.h"
+
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -24,7 +27,26 @@ const char kRouter[] = "https://routing.openstreetmap.de/routed-car/route/v1/dri
 const char kGeocoder[] = "https://photon.komoot.io/";
 const char kGeocoder2[] = "https://nominatim.openstreetmap.org/search";
 const char kLimits[] = "https://valhalla1.openstreetmap.de/trace_attributes";
+const char kTollFreeRouter[] = "https://valhalla1.openstreetmap.de/route"; // Valhalla, for avoiding tolls
 constexpr double kLimitsMetres = 40000; // asked for at a time
+
+// A Valhalla /route request that avoids tolls, asking for OSRM-format output so the
+// same Route::fromOsrm parser reads it.
+QByteArray valhallaTollFreeBody(const QVector<LatLon> &points, int alternates)
+{
+    QJsonArray locations;
+    for (const LatLon &p : points)
+        locations.append(QJsonObject{{QStringLiteral("lat"), p.lat}, {QStringLiteral("lon"), p.lon}});
+    QJsonObject body{
+        {QStringLiteral("locations"), locations},
+        {QStringLiteral("costing"), QStringLiteral("auto")},
+        {QStringLiteral("costing_options"),
+         QJsonObject{{QStringLiteral("auto"), QJsonObject{{QStringLiteral("use_tolls"), 0}}}}},
+        {QStringLiteral("format"), QStringLiteral("osrm")}};
+    if (alternates > 0)
+        body.insert(QStringLiteral("alternates"), alternates);
+    return QJsonDocument(body).toJson(QJsonDocument::Compact);
+}
 constexpr double kNearRoute = 2500;     // metres off the route still count as along it
 
 QNetworkRequest request(const QUrl &url)
@@ -53,6 +75,32 @@ LatLon placeAt(const QVariantMap &place)
     p.lat = place.value(QStringLiteral("lat")).toDouble();
     p.lon = place.value(QStringLiteral("lon")).toDouble();
     return p;
+}
+
+// Delay from the congested stretches Google marks along the whole route, so jams hours
+// ahead count too (the summary figure leans on conditions near the start). Each jam's
+// free-flow time is stretched by how slow it is: light ~1.3x, medium ~2x, heavy ~3.3x.
+// Initial bearing from a to b, in degrees (0 = north, clockwise).
+double bearingDeg(const LatLon &a, const LatLon &b)
+{
+    const double lat1 = radians(a.lat), lat2 = radians(b.lat), dLon = radians(b.lon - a.lon);
+    const double y = std::sin(dLon) * std::cos(lat2);
+    const double x = std::cos(lat1) * std::sin(lat2) - std::sin(lat1) * std::cos(lat2) * std::cos(dLon);
+    const double deg = std::atan2(y, x) * 180.0 / M_PI;
+    return deg < 0 ? deg + 360 : deg;
+}
+
+double jamDelaySeconds(const QVector<GoogleTraffic::Jam> &jams, double metres, double seconds)
+{
+    if (metres <= 0 || seconds <= 0)
+        return 0;
+    const double freeFlowSpeed = metres / seconds; // m/s over the whole route
+    double extra = 0;
+    for (const GoogleTraffic::Jam &j : jams) {
+        const double slower = j.level >= 3 ? 2.3 : j.level == 2 ? 1.0 : 0.33; // added fraction of time
+        extra += (j.length / freeFlowSpeed) * slower;
+    }
+    return extra;
 }
 
 QString minutesText(double seconds)
@@ -87,6 +135,14 @@ Navigator::Navigator(const QString &tileDir, QNetworkAccessManager *net, QSettin
     auto *sun = new QTimer(this);
     connect(sun, &QTimer::timeout, this, &Navigator::updateColours);
     sun->start(60000);
+    m_traffic = new GoogleTraffic(this);
+    connect(m_traffic, &GoogleTraffic::logLine, this, &Navigator::logLine);
+    if (traffic())
+        m_traffic->refreshCalibration();
+
+    m_cameras = new Cameras(net, this);
+    connect(m_cameras, &Cameras::logLine, this, &Navigator::logLine);
+    connect(m_cameras, &Cameras::changed, this, &Navigator::changed); // repaint when the set loads
 }
 
 QString Navigator::distanceText(double metres, bool miles)
@@ -110,6 +166,9 @@ NavState Navigator::state() const
     if (m_map.hasFix() && m_speed >= 0)
         s.speed = QString::number(qRound(m_speed * (miles ? 2.23694 : 3.6)));
     s.speedUnit = miles ? tr("mph") : tr("km/h");
+    s.cameraDistance = m_camDist; // shown with or without an active route
+    s.cameraType = m_camType;
+    s.cameraLimit = m_camLimit > 0 ? qRound(m_camLimit * (miles ? 0.621371 : 1.0)) : 0;
     s.message = m_message;
     if (!m_follower.active())
         return s;
@@ -129,7 +188,7 @@ NavState Navigator::state() const
             s.limit = miles ? qRound(limit / 1.609344 / 5) * 5 : limit;
             s.speeding = m_speed * 3.6 > limit + (miles ? 5 : 4);
         }
-    const double seconds = m_follower.secondsLeft();
+    const double seconds = m_follower.secondsLeft() * m_trafficFactor;
     s.minutes = minutesText(seconds);
     s.arrival = timeOfDay(QDateTime::currentDateTime().addSecs(qRound(seconds)));
     s.left = distanceText(m_follower.metresLeft(), miles);
@@ -187,7 +246,7 @@ void Navigator::applyFix(const LatLon &pos, double accuracy, double course, doub
             m_follower.route().stops.removeFirst();
         }
         if (m_follower.onRoute() && !m_follower.arrived())
-            say(m_guidance.update(m_follower, speed, usesMiles()));
+            say(m_guidance.update(m_follower, speed, usesMiles(), sayStreets()));
         requestLimits();
     }
 
@@ -207,7 +266,49 @@ void Navigator::applyFix(const LatLon &pos, double accuracy, double course, doub
         emit logLine(QStringLiteral("Map: left the route"));
         requestRoute();
     }
+    updateCameras();
     emit changed();
+}
+
+void Navigator::updateCameras()
+{
+    if (!cameras() || !m_cameras || !m_map.hasFix()) {
+        m_camDist = m_camType = m_camLimit = 0;
+        m_camWarnKey.clear();
+        return;
+    }
+    m_cameras->ensureAround(m_pos);
+
+    constexpr double kWarnMetres = 500;
+    constexpr double kMinSpeed = 4.0; // m/s (~14 km/h): don't warn while crawling or parked
+    int bestDist = 0, bestType = 0, bestLimit = 0;
+    QString bestKey;
+    if (m_speed >= kMinSpeed) {
+        double nearest = kWarnMetres + 1;
+        for (const Cameras::Cam &c : m_cameras->all()) {
+            const double d = distanceMetres(m_pos, c.pos);
+            if (d > kWarnMetres || d >= nearest)
+                continue;
+            if (m_course >= 0) { // only cameras ahead, within a forward cone
+                double diff = std::fabs(bearingDeg(m_pos, c.pos) - m_course);
+                if (diff > 180)
+                    diff = 360 - diff;
+                if (diff > 75)
+                    continue;
+            }
+            nearest = d;
+            bestDist = qRound(d);
+            bestType = c.type;
+            bestLimit = c.limitKmh;
+            bestKey = QStringLiteral("%1,%2").arg(c.pos.lat, 0, 'f', 5).arg(c.pos.lon, 0, 'f', 5);
+        }
+    }
+    m_camDist = bestDist;
+    m_camType = bestType;
+    m_camLimit = bestLimit;
+    if (!bestKey.isEmpty() && bestKey != m_camWarnKey)
+        emit cameraAlert(); // one chime as it comes into range
+    m_camWarnKey = bestKey;
 }
 
 void Navigator::setDemo(bool on)
@@ -246,6 +347,8 @@ void Navigator::go(const QVariantMap &place)
     stop();
     m_destination = place;
     m_wantRoute = true;
+    m_tollFallback = false; // try toll-free routing afresh for this trip
+    m_trafficFactor = 1.0;
     remember(place);
 
     if (m_map.hasFix())
@@ -288,6 +391,16 @@ QUrl Navigator::routeUrl(const QVector<LatLon> &points, int alternatives) const
     return url;
 }
 
+QNetworkReply *Navigator::sendRoute(const QVector<LatLon> &points, int alternatives)
+{
+    if (avoidTolls() && !m_tollFallback) { // Valhalla, tolls avoided, OSRM-format answer
+        QNetworkRequest req = request(QUrl(QString::fromLatin1(kTollFreeRouter)));
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        return m_net->post(req, valhallaTollFreeBody(points, alternatives));
+    }
+    return m_net->get(request(routeUrl(points, alternatives)));
+}
+
 void Navigator::requestRoute()
 {
     m_wantRoute = false;
@@ -302,7 +415,7 @@ void Navigator::requestRoute()
         points.append(placeAt(stop));
     points.append(placeAt(m_destination));
     const int id = ++m_routeRequest;
-    QNetworkReply *reply = m_net->get(request(routeUrl(points, 0)));
+    QNetworkReply *reply = sendRoute(points, 0);
     QTimer::singleShot(20000, reply, &QNetworkReply::abort);
     connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
         reply->deleteLater();
@@ -310,6 +423,12 @@ void Navigator::requestRoute()
             return;
         const QByteArray body = reply->readAll();
         if (reply->error() != QNetworkReply::NoError && !body.contains("\"code\"")) {
+            if (avoidTolls() && !m_tollFallback) { // the toll-free router did not answer; use the normal one
+                m_tollFallback = true;
+                emit logLine(QStringLiteral("Map: toll-free router unreachable; routing normally"));
+                requestRoute();
+                return;
+            }
             m_routing = false;
             emit logLine(QStringLiteral("Map: no answer from the route server: ") + reply->errorString());
             if (m_follower.active())
@@ -331,6 +450,12 @@ void Navigator::useRoute(const QByteArray &osrm)
     QString error;
     const Route route = Route::fromOsrm(osrm, &error);
     if (route.isEmpty()) {
+        if (avoidTolls() && !m_tollFallback) { // toll-free routing gave nothing; use the normal router
+            m_tollFallback = true;
+            emit logLine(QStringLiteral("Map: no toll-free route; routing normally"));
+            requestRoute();
+            return;
+        }
         if (!m_follower.active())
             setMessage(error);
         return;
@@ -359,6 +484,8 @@ void Navigator::adopt(const Route &route, bool rerouted)
                      .arg(qRound(route.seconds / 60)).arg(route.steps.size()));
     prefetchAlong();
     requestLimits();
+    m_trafficFactor = 1.0; // the new route's free-flow time, until Google answers
+    askTraffic();
     emit changed();
 }
 
@@ -443,11 +570,18 @@ void Navigator::requestPlan()
             points.append(placeAt(stop));
         points.append(placeAt(m_destination));
     }
-    ask(request(routeUrl(points, m_planAsStop ? 0 : 3)), [this, id](bool ok, const QByteArray &body) {
+    QNetworkReply *reply = sendRoute(points, m_planAsStop ? 0 : 3);
+    QTimer::singleShot(15000, reply, &QNetworkReply::abort);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+        reply->deleteLater();
         if (id != m_planRequest || !m_planning)
             return;
-        if (ok || body.contains("\"code\"")) {
+        const QByteArray body = reply->readAll();
+        if (reply->error() == QNetworkReply::NoError || body.contains("\"code\"")) {
             usePlan(body);
+        } else if (avoidTolls() && !m_tollFallback) { // toll-free router unreachable; use the normal one
+            m_tollFallback = true;
+            requestPlan();
         } else {
             m_planMessage = tr("No connection to the route server");
             emit planChanged();
@@ -459,10 +593,39 @@ void Navigator::usePlan(const QByteArray &osrm)
 {
     QString error;
     m_plans = Route::allFromOsrm(osrm, &error).mid(0, 3);
+    if (m_plans.isEmpty() && avoidTolls() && !m_tollFallback) { // toll-free routing gave nothing; route normally
+        m_tollFallback = true;
+        emit logLine(QStringLiteral("Map: no toll-free route; routing normally"));
+        requestPlan();
+        return;
+    }
     m_planMessage = m_plans.isEmpty() ? error : QString();
     m_planChosen = 0;
+    m_planFactor = 1.0; // a fresh set of routes: no traffic delay until Google answers
+    m_planJamDelay = 0;
+    // Ask Google how much the current traffic adds, to show a delay on each route.
+    m_planTrafficBusy = m_traffic && traffic() && !m_planAsStop && !m_plans.isEmpty();
     m_map.setChoices(m_plans, 0);
     emit planChanged();
+    if (m_planTrafficBusy) {
+        const LatLon dest = placeAt(m_planPlace);
+        const int id = m_planRequest;
+        m_traffic->factorFor(m_pos, dest, [this, id](double factor, const QVector<GoogleTraffic::Jam> &jams) {
+            if (id != m_planRequest)
+                return; // a newer plan took over; leave its status alone
+            m_planTrafficBusy = false; // answered or failed: the "checking" note goes away
+            if (factor > 0)
+                m_planFactor = factor;
+            // Whole-route delay from the jams, as a floor under the summary figure.
+            if (!m_plans.isEmpty())
+                m_planJamDelay = jamDelaySeconds(jams, m_plans.first().metres(), m_plans.first().seconds);
+            emit logLine(QStringLiteral("Traffic: plan delay %1 s from summary, %2 s from %3 jams on the route")
+                             .arg(qRound(m_plans.isEmpty() ? 0 : m_plans.first().seconds * (m_planFactor - 1.0)))
+                             .arg(qRound(m_planJamDelay))
+                             .arg(jams.size()));
+            emit planChanged();
+        });
+    }
 }
 
 PlanState Navigator::plan() const
@@ -475,11 +638,21 @@ PlanState Navigator::plan() const
     s.detail = m_planPlace.value(QStringLiteral("detail")).toString();
     s.message = m_planMessage;
     s.chosen = m_planChosen;
-    for (const Route &r : m_plans) {
+    if (m_planTrafficBusy)
+        s.trafficStatus = tr("Checking traffic…");
+    for (int idx = 0; idx < m_plans.size(); ++idx) {
+        const Route &r = m_plans[idx];
         PlanState::Option o;
         o.minutes = minutesText(r.seconds);
         o.distance = distanceText(r.metres(), usesMiles());
         o.via = r.summary;
+        if (!m_planAsStop) { // how much current + predicted traffic adds
+            double extra = r.seconds * (m_planFactor - 1.0);
+            if (idx == 0) // the jam spans are Google's best route, i.e. this one
+                extra = qMax(extra, m_planJamDelay);
+            if (extra >= 45)
+                o.delay = minutesText(extra);
+        }
         if (m_planAsStop) {
             const double more = r.seconds - m_follower.secondsLeft();
             o.minutes = more < 60 ? tr("No detour") : tr("+%1").arg(minutesText(more));
@@ -594,6 +767,99 @@ void Navigator::setColours(int mode)
     updateColours();
     emit changed();
 }
+bool Navigator::avoidTolls() const
+{
+    return m_settings->value(QStringLiteral("map/avoidTolls"), false).toBool();
+}
+void Navigator::setAvoidTolls(bool on)
+{
+    if (on == avoidTolls())
+        return;
+    m_settings->setValue(QStringLiteral("map/avoidTolls"), on);
+    m_tollFallback = false; // give the new choice a fresh try
+    emit changed();
+    if (navigating() && !m_destination.isEmpty())
+        requestRoute(); // recompute the current route with the new choice
+}
+bool Navigator::traffic() const
+{
+    return m_settings->value(QStringLiteral("map/traffic"), false).toBool();
+}
+void Navigator::setTraffic(bool on)
+{
+    if (on == traffic())
+        return;
+    m_settings->setValue(QStringLiteral("map/traffic"), on);
+    emit changed();
+    if (on && m_traffic)
+        m_traffic->refreshCalibration();
+    if (!on) {
+        m_trafficFactor = 1.0; // back to free-flow times at once
+        emit changed();
+    } else if (navigating()) {
+        askTraffic(); // apply it to the trip we are on
+    }
+}
+
+bool Navigator::cameras() const
+{
+    return m_settings->value(QStringLiteral("map/cameras"), false).toBool();
+}
+void Navigator::setCameras(bool on)
+{
+    if (on == cameras())
+        return;
+    m_settings->setValue(QStringLiteral("map/cameras"), on);
+    if (!on && m_cameras) {
+        m_cameras->clear();
+        m_camDist = m_camType = m_camLimit = 0;
+        m_camWarnKey.clear();
+    } else if (on && m_map.hasFix()) {
+        m_cameras->ensureAround(m_pos); // start loading right away
+    }
+    emit changed();
+}
+bool Navigator::sayStreets() const
+{
+    return m_settings->value(QStringLiteral("map/sayStreets"), true).toBool();
+}
+void Navigator::setSayStreets(bool on)
+{
+    if (on == sayStreets())
+        return;
+    m_settings->setValue(QStringLiteral("map/sayStreets"), on);
+    emit changed();
+}
+
+bool Navigator::routeChoice() const
+{
+    return m_settings->value(QStringLiteral("map/routeChoice"), true).toBool();
+}
+void Navigator::setRouteChoice(bool on)
+{
+    if (on == routeChoice())
+        return;
+    m_settings->setValue(QStringLiteral("map/routeChoice"), on);
+    emit changed();
+}
+
+void Navigator::askTraffic()
+{
+    if (!m_traffic || !traffic() || !navigating() || m_destination.isEmpty())
+        return;
+    const LatLon dest = placeAt(m_destination);
+    const int id = m_routeRequest;
+    m_traffic->factorFor(m_pos, dest, [this, id](double factor, const QVector<GoogleTraffic::Jam> &jams) {
+        if (id != m_routeRequest || factor <= 0)
+            return; // superseded, or nothing usable: keep the free-flow time
+        m_trafficFactor = factor;
+        QVector<Route::Congestion> cong;
+        for (const GoogleTraffic::Jam &j : jams)
+            cong.append({j.start, j.start + j.length, j.level});
+        m_follower.route().congestion = cong; // colour the drawn route by traffic
+        emit changed();
+    });
+}
 
 void Navigator::updateColours()
 {
@@ -616,13 +882,21 @@ void Navigator::ask(const QNetworkRequest &req, const std::function<void(bool, c
 
 const QVector<Navigator::Category> &Navigator::categories()
 {
+    // The button labels are translated in CarScreen (tr(cat.label)); the "single" names in
+    // Navigator (tr(c.single)). Mark both for lupdate in their own contexts.
     static const QVector<Category> all{
-        {"gas", "Gas", "Gas station", "amenity:fuel", "fuel"},
-        {"food", "Food", "Restaurant", "amenity:restaurant amenity:fast_food", "restaurant fast_food"},
-        {"coffee", "Coffee", "Coffee shop", "amenity:cafe", "cafe"},
-        {"groceries", "Groceries", "Supermarket", "shop:supermarket", "supermarket grocery"},
-        {"parking", "Parking", "Parking", "amenity:parking", "parking"},
-        {"hotels", "Hotels", "Hotel", "tourism:hotel tourism:motel", "hotel motel lodging"},
+        {"gas", QT_TRANSLATE_NOOP("CarScreen", "Gas"), QT_TRANSLATE_NOOP("Navigator", "Gas station"),
+         "amenity:fuel", "fuel"},
+        {"food", QT_TRANSLATE_NOOP("CarScreen", "Food"), QT_TRANSLATE_NOOP("Navigator", "Restaurant"),
+         "amenity:restaurant amenity:fast_food", "restaurant fast_food"},
+        {"coffee", QT_TRANSLATE_NOOP("CarScreen", "Coffee"), QT_TRANSLATE_NOOP("Navigator", "Coffee shop"),
+         "amenity:cafe", "cafe"},
+        {"groceries", QT_TRANSLATE_NOOP("CarScreen", "Groceries"), QT_TRANSLATE_NOOP("Navigator", "Supermarket"),
+         "shop:supermarket", "supermarket grocery"},
+        {"parking", QT_TRANSLATE_NOOP("CarScreen", "Parking"), QT_TRANSLATE_NOOP("Navigator", "Parking"),
+         "amenity:parking", "parking"},
+        {"hotels", QT_TRANSLATE_NOOP("CarScreen", "Hotels"), QT_TRANSLATE_NOOP("Navigator", "Hotel"),
+         "tourism:hotel tourism:motel", "hotel motel lodging"},
     };
     return all;
 }

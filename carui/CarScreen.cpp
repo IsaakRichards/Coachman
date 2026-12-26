@@ -18,7 +18,6 @@ const QColor kDim(0xa3, 0xaf, 0xc2);
 const QColor kFaint(0x5b, 0x66, 0x78);
 const QColor kPanel(0x1d, 0x26, 0x35);
 const QColor kPressed(0x35, 0x44, 0x5c);
-const QColor kBrass(0xf2, 0xb5, 0x44); // the lamps on a coach
 const QColor kInk(0x14, 0x1a, 0x25);
 
 const QColor kCard(0x16, 0x1b, 0x24, 238);
@@ -26,6 +25,8 @@ const QColor kBanner(0x06, 0x4a, 0x74, 245);
 const QColor kGreen(0x6f, 0xd0, 0x7c);
 const QColor kRed(0xff, 0x8a, 0x80);
 const QString kKeys = QStringLiteral("1234567890qwertyuiopasdfghjkl'zxcvbnm-&.");
+const QString kPad = QStringLiteral("123456789*0#"); // the dial pad, row by row
+const QString kAbc = QStringLiteral("qwertzuiopasdfghjklyxcvbnm"); // Phone search keyboard, rows of 10/9/7
 
 QString clockText(qint64 ms)
 {
@@ -180,6 +181,55 @@ void CarScreen::setMapOnHome(bool on)
     emit changed();
 }
 
+void CarScreen::setAccent(const QColor &c)
+{
+    const QColor next = c.isValid() ? c : QColor(0xf2, 0xb5, 0x44);
+    if (next == m_accent)
+        return;
+    m_accent = next;
+    emit changed();
+}
+
+void CarScreen::setCall(Call state, const QString &name, const QString &number, bool muted)
+{
+    if (state == m_call && name == m_callName && number == m_callNumber && muted == m_callMuted)
+        return;
+    m_call = state;
+    m_callName = name;
+    m_callNumber = number;
+    m_callMuted = muted;
+    m_pressed = None;
+    layout(); // the overlay has its own buttons
+    emit changed();
+}
+
+void CarScreen::setCallSeconds(int s)
+{
+    if (s == m_callSeconds)
+        return;
+    m_callSeconds = s;
+    if (m_call == Call::Active)
+        emit changed();
+}
+
+void CarScreen::setFavorites(const QVector<Contact> &favorites)
+{
+    m_favorites = favorites;
+    if (m_page == Page::Phone) {
+        layout();
+        emit changed();
+    }
+}
+
+void CarScreen::setContactMatches(const QVector<Contact> &matches)
+{
+    m_matches = matches;
+    if (m_page == Page::Phone) {
+        layout();
+        emit changed();
+    }
+}
+
 void CarScreen::setPage(Page page)
 {
     if (page == m_page)
@@ -312,13 +362,75 @@ bool CarScreen::showsProgress() const
 void CarScreen::layout()
 {
     m_hits.clear();
+    if (m_call != Call::None) { // a call takes over the whole screen
+        const QRectF a = pageArea();
+        const qreal bw = qMin(u(300), (a.width() - u(60)) / 2), bh = u(96);
+        const qreal y = a.bottom() - bh - u(40);
+        if (m_call == Call::Incoming) {
+            m_hits.append({Reject, QRectF(a.center().x() - bw - u(10), y, bw, bh), true});
+            m_hits.append({Answer, QRectF(a.center().x() + u(10), y, bw, bh), true});
+        } else { // dialing or active
+            m_hits.append({MuteMic, QRectF(a.center().x() - bw - u(10), y, bw, bh), m_call == Call::Active});
+            m_hits.append({HangUp, QRectF(a.center().x() + u(10), y, bw, bh), true});
+        }
+        return;
+    }
     const QRectF a = pageArea(), menu = menuArea();
-    const Button nav[] = {NavHome, NavMaps, NavMusic};
-    for (int i = 0; i < 3; ++i)
+    const Button nav[] = {NavHome, NavMaps, NavPhone, NavMusic};
+    constexpr int kNav = 4;
+    for (int i = 0; i < kNav; ++i)
         m_hits.append({nav[i],
-                       m_menuAtBottom ? QRectF(menu.left() + i * menu.width() / 3, menu.top(), menu.width() / 3, menu.height())
-                                      : QRectF(menu.left(), menu.top() + i * menu.height() / 3, menu.width(), menu.height() / 3),
+                       m_menuAtBottom ? QRectF(menu.left() + i * menu.width() / kNav, menu.top(), menu.width() / kNav, menu.height())
+                                      : QRectF(menu.left(), menu.top() + i * menu.height() / kNav, menu.width(), menu.height() / kNav),
                        true});
+
+    if (m_page == Page::Phone) { // the Phone page's own list, keyboard and dial pad, not a map page
+        m_hits.append({Back, QRectF(a.left() + u(10), a.top() + u(8), u(72), u(64)), true});
+        // Two tabs below the field: the letter keyboard (search by name) and the number pad.
+        const qreal tabTop = a.top() + u(74), tabH = u(42), tabW = (a.width() - u(32)) / 2;
+        m_hits.append({TabKeys, QRectF(a.left() + u(16), tabTop, tabW - u(6), tabH), true});
+        m_hits.append({TabPad, QRectF(a.left() + u(22) + tabW, tabTop, tabW - u(6), tabH), true});
+        const qreal contentTop = tabTop + tabH + u(10);
+        const bool canCall = !m_dial.trimmed().isEmpty();
+
+        if (m_phoneKeyboard) { // letters: a few match rows on top, the keyboard filling the rest
+            // Keep a fixed, always-visible list (so matches show even on a short screen); the
+            // keyboard takes whatever is left and its keys size to fit.
+            const int listRows = m_menuAtBottom ? 2 : 3;
+            for (int i = 0; i < qMin(listRows, phoneList().size()); ++i)
+                m_hits.append({Button(Fav0 + i), QRectF(a.left() + u(16), contentTop + i * u(66), a.width() - u(32), u(60)), true});
+            const qreal kbTop = contentTop + listRows * u(66) + u(6);
+            const qreal kh = (a.bottom() - u(6) - kbTop) / 4;
+            const qreal w = (a.width() - u(20)) / 10;
+            const qreal rowOff[3] = {0, w / 2, w * 3 / 2}; // centre the 9- and 7-key rows
+            const int rowLen[3] = {10, 9, 7};
+            int k = 0;
+            for (int r = 0; r < 3; ++r)
+                for (int cI = 0; cI < rowLen[r]; ++cI, ++k)
+                    m_hits.append({Button(Key0 + k),
+                                   QRectF(a.left() + u(10) + rowOff[r] + cI * w, kbTop + r * kh, w, kh).adjusted(u(3), u(3), -u(3), -u(3)), true});
+            // Bottom row: backspace, a wide space, and Call.
+            const qreal by = kbTop + 3 * kh;
+            m_hits.append({PadErase, QRectF(a.left() + u(10), by, u(120), kh).adjusted(u(3), u(3), -u(3), -u(3)), !m_dial.isEmpty()});
+            m_hits.append({Space2, QRectF(a.left() + u(134), by, a.width() - u(144) - u(190), kh).adjusted(u(3), u(3), -u(3), -u(3)), true});
+            m_hits.append({PadCall, QRectF(a.right() - u(196), by, u(186), kh).adjusted(u(3), u(3), -u(3), -u(3)), canCall});
+        } else { // numbers: the pad on the right, the list on the left
+            const qreal padW = u(300), padX = a.right() - u(16) - padW;
+            const qreal padH = a.bottom() - u(16) - contentTop, kw = padW / 3, kh = padH / 5;
+            for (int i = 0; i < kPad.size(); ++i)
+                m_hits.append({Button(Pad0 + i),
+                               QRectF(padX + (i % 3) * kw, contentTop + (i / 3) * kh, kw, kh).adjusted(u(4), u(4), -u(4), -u(4)), true});
+            const qreal by = contentTop + 4 * kh;
+            m_hits.append({PadErase, QRectF(padX, by, kw, kh).adjusted(u(4), u(4), -u(4), -u(4)), !m_dial.isEmpty()});
+            m_hits.append({PadCall, QRectF(padX + kw, by, 2 * kw, kh).adjusted(u(4), u(4), -u(4), -u(4)), canCall});
+            const qreal listLeft = a.left() + u(16), listW = padX - u(16) - listLeft;
+            const int fit = int((a.bottom() - u(16) - contentTop) / u(76));
+            const int count = qMin(qMin(rows(), fit), phoneList().size());
+            for (int i = 0; i < count; ++i)
+                m_hits.append({Button(Fav0 + i), QRectF(listLeft, contentTop + i * u(76), listW, u(68)), true});
+        }
+        return;
+    }
 
     if (m_navigator && m_page != Page::Music && (m_page != Page::Home || dash())) {
         layoutPages();
@@ -453,6 +565,7 @@ void CarScreen::layoutPages()
             add(Speak, QRectF(m.center().x() - u(75), m.top() + u(96), u(150), u(150)));
         break;
     case Page::Music: break;
+    case Page::Phone: break; // handled in layout() before this
     }
 }
 
@@ -463,6 +576,11 @@ QVariantList CarScreen::shownResults() const
 
 void CarScreen::openPlan(const QVariantMap &place, bool asStop)
 {
+    if (!asStop && !m_navigator->routeChoice()) { // go straight to the fastest route
+        m_navigator->go(place);
+        setPage(Page::Maps);
+        return;
+    }
     m_planFrom = m_page;
     m_navigator->planRoute(place, asStop);
     m_navigator->map()->showOverview();
@@ -538,12 +656,22 @@ void CarScreen::activate(Button b)
     switch (b) {
     case NavHome: setPage(Page::Home); break;
     case NavMaps: setPage(Page::Maps); break;
+    case NavPhone:
+        m_dial.clear();
+        m_matches.clear();
+        setPage(Page::Phone);
+        emit phoneOpened();
+        break;
     case OpenMap: setPage(Page::Maps); break;
     case WhereTo: setPage(Page::Places); break;
     case Speak: speakPressed(); break;
     case Back:
         if (m_page == Page::Voice) {
             setPage(m_voiceFrom);
+            break;
+        }
+        if (m_page == Page::Phone) {
+            setPage(Page::Home);
             break;
         }
         if (m_page == Page::Plan) {
@@ -567,7 +695,16 @@ void CarScreen::activate(Button b)
             m_navigator->map()->recenter();
         layout();
         break;
-    case Mute: m_navigator->setVoice(!m_navigator->voice()); break;
+    case Mute: // cycle: off -> speak without street names -> speak with them -> off
+        if (!m_navigator->voice()) {
+            m_navigator->setVoice(true);
+            m_navigator->setSayStreets(false);
+        } else if (!m_navigator->sayStreets()) {
+            m_navigator->setSayStreets(true);
+        } else {
+            m_navigator->setVoice(false);
+        }
+        break;
     case EndRoute:
         m_navigator->stop();
         m_navigator->map()->recenter();
@@ -608,10 +745,51 @@ void CarScreen::activate(Button b)
     case Previous: emit previous(); break;
     case PlayPause: emit playPause(); break;
     case Next: emit next(); break;
+    case Answer: emit answerCall(); break;
+    case Reject: emit rejectCall(); break;
+    case HangUp: emit hangUpCall(); break;
+    case MuteMic: emit toggleCallMute(); break;
+    case TabKeys:
+    case TabPad:
+        m_phoneKeyboard = b == TabKeys;
+        layout();
+        emit changed();
+        break;
+    case Space2:
+        if (!m_dial.endsWith(QLatin1Char(' ')))
+            m_dial += QLatin1Char(' ');
+        emit dialQueryChanged(m_dial);
+        layout();
+        emit changed();
+        break;
+    case PadErase:
+        m_dial.chop(1);
+        emit dialQueryChanged(m_dial);
+        layout();
+        emit changed();
+        break;
+    case PadCall:
+        if (!m_dial.trimmed().isEmpty())
+            emit dialNumber(m_dial.trimmed()); // dial exactly what was typed (short codes must stay intact)
+        break;
     case None: break;
     default:
-        if (b >= Key0) {
-            m_typed += kKeys.mid(b - Key0, 1);
+        if (b >= Pad0) {
+            m_dial += kPad.mid(b - Pad0, 1);
+            emit dialQueryChanged(m_dial);
+            layout();
+            emit changed();
+        } else if (b >= Fav0) {
+            const int i = b - Fav0;
+            if (i < phoneList().size())
+                emit dialNumber(phoneList()[i].number);
+        } else if (b >= Key0) {
+            if (m_page == Page::Phone) { // the Phone search keyboard types into the number/name field
+                m_dial += kAbc.mid(b - Key0, 1);
+                emit dialQueryChanged(m_dial);
+            } else {
+                m_typed += kKeys.mid(b - Key0, 1);
+            }
             layout();
             emit changed();
         } else if (b >= Option0) {
@@ -668,9 +846,144 @@ bool CarScreen::key(int code, bool down)
 
 // ---- drawing ----
 
+void CarScreen::paintCall(QPainter &p)
+{
+    QLinearGradient bg(0, 0, 0, m_video.height());
+    bg.setColorAt(0, QColor(0x12, 0x18, 0x24));
+    bg.setColorAt(1, QColor(0x08, 0x0c, 0x14));
+    p.fillRect(QRectF(0, 0, m_video.width(), m_video.height()), bg);
+    const QRectF a = pageArea();
+
+    const QPointF c(a.center().x(), a.top() + u(104));
+    p.setPen(Qt::NoPen);
+    p.setBrush(m_call == Call::Incoming ? kGreen : m_accent);
+    p.drawEllipse(c, u(52), u(52));
+    p.setPen(QPen(kInk, u(9), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin)); // a handset
+    p.setBrush(Qt::NoBrush);
+    QPainterPath hs(c + QPointF(-u(15), -u(9)));
+    hs.cubicTo(c + QPointF(-u(19), u(1)), c + QPointF(-u(1), u(19)), c + QPointF(u(9), u(15)));
+    p.drawPath(hs);
+
+    const QString who = !m_callName.isEmpty() ? m_callName
+                        : !m_callNumber.isEmpty() ? m_callNumber : tr("Unknown");
+    paintText(p, QRectF(a.left() + u(20), c.y() + u(72), a.width() - u(40), u(46)), who, 34, kText, true, Qt::AlignCenter);
+    QString sub;
+    if (m_call == Call::Incoming)
+        sub = tr("Incoming call");
+    else if (m_call == Call::Dialing)
+        sub = tr("Calling…");
+    else
+        sub = QStringLiteral("%1:%2").arg(m_callSeconds / 60, 2, 10, QLatin1Char('0'))
+                  .arg(m_callSeconds % 60, 2, 10, QLatin1Char('0'));
+    // When we have a name, show the number quietly under it too.
+    if (!m_callName.isEmpty() && !m_callNumber.isEmpty() && m_call == Call::Incoming)
+        sub = tr("Incoming call") + QStringLiteral("  ·  ") + m_callNumber;
+    paintText(p, QRectF(a.left() + u(20), c.y() + u(120), a.width() - u(40), u(34)), sub, 22, kDim, false, Qt::AlignCenter);
+
+    for (const Hit &h : m_hits) {
+        const bool pressed = pressing(h.button);
+        QColor fill = kCard;
+        QString label;
+        bool darkText = true;
+        switch (h.button) {
+        case Answer: fill = kGreen; label = tr("Answer"); break;
+        case Reject: fill = kRed; label = tr("Decline"); break;
+        case HangUp: fill = kRed; label = tr("Hang up"); break;
+        case MuteMic:
+            fill = m_callMuted ? m_accent : kCard;
+            label = m_callMuted ? tr("Unmute") : tr("Mute");
+            darkText = m_callMuted;
+            break;
+        default: continue;
+        }
+        box(p, h.rect, pressed ? fill.darker(130) : fill, h.rect.height() / 2);
+        paintText(p, h.rect, label, 28, darkText ? kInk : kText, true, Qt::AlignCenter);
+    }
+}
+
+void CarScreen::paintPhone(QPainter &p)
+{
+    paintHeader(p, QString());
+    const QRectF m = pageArea();
+
+    // The number / name field, right of the Back arrow.
+    const qreal fieldLeft = m.left() + u(92);
+    const QRectF field(fieldLeft, m.top() + u(12), m.right() - u(16) - fieldLeft, u(56));
+    box(p, field, kPanel, field.height() / 2);
+    if (m_dial.isEmpty())
+        paintText(p, field.adjusted(u(24), 0, -u(16), 0),
+                  m_phoneKeyboard ? tr("Search contacts") : tr("Dial a number"), 24, kFaint, true);
+    else
+        paintText(p, field.adjusted(u(24), 0, -u(16), 0), m_dial + QLatin1Char('|'), 28, kText, true);
+
+    // The two tabs.
+    const auto tab = [&](Button b, const QString &label, bool on) {
+        box(p, buttonRect(b), pressing(b) ? kPressed : (on ? m_accent : kPanel), u(12));
+        paintText(p, buttonRect(b), label, 22, on ? kInk : kText, true, Qt::AlignCenter);
+    };
+    tab(TabKeys, tr("Keyboard"), m_phoneKeyboard);
+    tab(TabPad, tr("Keypad"), !m_phoneKeyboard);
+
+    // The list: favourites when nothing is typed, otherwise the search matches.
+    const QVector<Contact> &list = phoneList();
+    const int shown = [&] {
+        int n = 0;
+        for (const Hit &h : m_hits)
+            if (h.button >= Fav0 && h.button < Pad0)
+                ++n;
+        return qMin(n, list.size());
+    }();
+    for (int i = 0; i < shown; ++i)
+        paintRow(p, buttonRect(Button(Fav0 + i)), pressing(Button(Fav0 + i)), m_accent, list[i].name, list[i].number, QString());
+    if (list.isEmpty()) {
+        const QRectF below = buttonRect(TabKeys);
+        const QString hint = !m_dial.isEmpty() ? tr("No match — tap Call to dial it")
+                             : m_phoneKeyboard ? tr("Type a name to find a contact")
+                                               : tr("Mark contacts as favourites to call them here");
+        paintText(p, QRectF(m.left() + u(16), below.bottom() + u(14), m.width() - u(32), u(40)), hint, 22, kDim, true,
+                  Qt::AlignHCenter | Qt::AlignTop);
+    }
+
+    // Backspace: a left chevron, so it needs no particular font.
+    const QRectF erase = buttonRect(PadErase);
+    box(p, erase, pressing(PadErase) ? kPressed : kPanel, u(12));
+    p.setPen(QPen(m_dial.isEmpty() ? kFaint : kText, u(5), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    const QPointF ec = erase.center();
+    p.drawLine(ec + QPointF(u(9), -u(11)), ec + QPointF(-u(9), 0));
+    p.drawLine(ec + QPointF(-u(9), 0), ec + QPointF(u(9), u(11)));
+
+    // Call.
+    const QRectF call = buttonRect(PadCall);
+    const bool canCall = !m_dial.trimmed().isEmpty();
+    box(p, call, pressing(PadCall) ? kGreen.darker(120) : (canCall ? kGreen : kPanel), u(12));
+    paintText(p, call, tr("Call"), 25, canCall ? kInk : kFaint, true, Qt::AlignCenter);
+
+    if (m_phoneKeyboard) { // the letter keyboard
+        box(p, buttonRect(Space2), pressing(Space2) ? kPressed : kPanel, u(12));
+        paintText(p, buttonRect(Space2), tr("space"), 22, kText, true, Qt::AlignCenter);
+        for (int i = 0; i < kAbc.size(); ++i) {
+            const Button b = Button(Key0 + i);
+            box(p, buttonRect(b), pressing(b) ? kPressed : kPanel, u(10));
+            paintText(p, buttonRect(b), kAbc.mid(i, 1).toUpper(), 26, kText, true, Qt::AlignCenter);
+        }
+    } else { // the dial pad
+        for (int i = 0; i < kPad.size(); ++i) {
+            const Button b = Button(Pad0 + i);
+            box(p, buttonRect(b), pressing(b) ? kPressed : kPanel, u(14));
+            paintText(p, buttonRect(b), kPad.mid(i, 1), 34, kText, true, Qt::AlignCenter);
+        }
+    }
+}
+
 void CarScreen::paint(QImage *image)
 {
     m_minute = QTime::currentTime().minute();
+    if (m_call != Call::None) { // a call takes over the whole screen
+        QPainter cp(image);
+        cp.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
+        paintCall(cp);
+        return;
+    }
     if (showsMap()) {
         if (m_page == Page::Home)
             paintDash(image);
@@ -700,6 +1013,7 @@ void CarScreen::paint(QImage *image)
     switch (m_page) {
     case Page::Home: paintHome(p); break;
     case Page::Music: paintMusic(p); break;
+    case Page::Phone: paintPhone(p); break;
     default:
         if (!m_navigator)
             paintText(p, pageArea(), tr("No map in this version"), 28, kDim, false, Qt::AlignCenter);
@@ -729,17 +1043,18 @@ void CarScreen::paintRail(QPainter &p)
 {
     p.fillRect(menuArea(), QColor(0, 0, 0, 70));
     for (const Hit &h : m_hits) {
-        if (h.button != NavHome && h.button != NavMaps && h.button != NavMusic)
+        if (h.button != NavHome && h.button != NavMaps && h.button != NavMusic && h.button != NavPhone)
             continue;
         const bool current = (h.button == NavHome && m_page == Page::Home)
-                             || (h.button == NavMaps && m_page != Page::Home && m_page != Page::Music)
+                             || (h.button == NavMaps && m_page != Page::Home && m_page != Page::Music && m_page != Page::Phone)
+                             || (h.button == NavPhone && m_page == Page::Phone)
                              || (h.button == NavMusic && m_page == Page::Music);
         if (m_pressInside && m_pressed == h.button)
             p.fillRect(h.rect, kPressed);
         if (current)
             p.fillRect(m_menuAtBottom ? QRectF(h.rect.left() + u(40), h.rect.top(), h.rect.width() - u(80), u(5))
-                                      : QRectF(h.rect.left(), h.rect.top() + u(16), u(5), h.rect.height() - u(32)), kBrass);
-        const QColor c = current ? kBrass : kDim;
+                                      : QRectF(h.rect.left(), h.rect.top() + u(16), u(5), h.rect.height() - u(32)), m_accent);
+        const QColor c = current ? m_accent : kDim;
         // The name is under the picture, or beside it in the lower bar.
         const QPointF o = h.rect.center() - (m_menuAtBottom ? QPointF(u(40), -u(2)) : QPointF(0, u(16)));
         p.setPen(Qt::NoPen);
@@ -766,6 +1081,12 @@ void CarScreen::paintRail(QPainter &p)
             path.lineTo(o + QPointF(-u(21), u(24)));
             path.closeSubpath();
             p.drawPath(path);
+        } else if (h.button == NavPhone) {
+            p.setPen(QPen(c, u(7), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin)); // a handset
+            p.setBrush(Qt::NoBrush);
+            QPainterPath hs(o + QPointF(-u(16), -u(16)));
+            hs.cubicTo(o + QPointF(-u(22), -u(2)), o + QPointF(u(2), u(22)), o + QPointF(u(16), u(16)));
+            p.drawPath(hs);
         } else {
             p.drawEllipse(o + QPointF(-u(12), u(15)), u(9), u(7));
             p.drawEllipse(o + QPointF(u(15), u(10)), u(9), u(7));
@@ -782,7 +1103,8 @@ void CarScreen::paintRail(QPainter &p)
         }
         paintText(p, m_menuAtBottom ? QRectF(o.x() + u(38), h.rect.top(), u(90), h.rect.height())
                                     : QRectF(h.rect.left(), o.y() + u(28), h.rect.width(), u(28)),
-                  h.button == NavHome ? tr("Home") : h.button == NavMaps ? tr("Maps") : tr("Music"),
+                  h.button == NavHome ? tr("Home") : h.button == NavMaps ? tr("Maps")
+                      : h.button == NavPhone ? tr("Phone") : tr("Music"),
                   m_menuAtBottom ? 22 : 19, c, current,
                   m_menuAtBottom ? Qt::AlignLeft | Qt::AlignVCenter : Qt::AlignCenter);
     }
@@ -859,7 +1181,7 @@ void CarScreen::paintMusic(QPainter &p)
     qreal y = a.center().y() - u(m_menuAtBottom ? 192 : 180);
     const bool on = m_np.available;
     if (on && !m_np.title.isEmpty())
-        paintText(p, QRectF(x, y, w, u(28)), m_np.player, 20, kBrass);
+        paintText(p, QRectF(x, y, w, u(28)), m_np.player, 20, m_accent);
     QString title = headline();
     QFont f = p.font();
     f.setPixelSize(qMax(1, qRound(u(34))));
@@ -885,7 +1207,7 @@ void CarScreen::paintMusic(QPainter &p)
         p.setPen(Qt::NoPen);
         p.setBrush(kPressed);
         p.drawRoundedRect(bar, u(4), u(4));
-        p.setBrush(kBrass);
+        p.setBrush(m_accent);
         p.drawRoundedRect(QRectF(bar.left(), bar.top(), qMax(bar.height(), bar.width() * pos / m_np.lengthMs),
                                  bar.height()), u(4), u(4));
         const QRectF times(x, bar.bottom() + u(4), w, u(26));
@@ -964,6 +1286,25 @@ void CarScreen::paintSpeed(QPainter &p, const QPointF &corner, const NavState &n
     paintText(p, QRectF(pill.left(), pill.top() + u(6), pill.width(), u(38)), nav.speed, 32, nav.speeding ? kRed : kText, true,
               Qt::AlignCenter);
     paintText(p, QRectF(pill.left(), pill.top() + u(42), pill.width(), u(22)), nav.speedUnit, 16, kDim, false, Qt::AlignCenter);
+    if (nav.cameraType > 0) { // discreet speed-camera badge above the speed pill
+        const double bw = u(156);
+        const QRectF cam(corner.x() - bw, pill.top() - u(54), bw, u(44));
+        box(p, cam, kCard, u(14));
+        const QColor accent = nav.cameraType == 2 ? kRed : m_accent; // red-light in red
+        const QRectF body(cam.left() + u(16), cam.center().y() - u(11), u(30), u(22));
+        p.setPen(Qt::NoPen);
+        p.setBrush(accent);
+        p.drawRoundedRect(body, u(4), u(4));
+        p.setBrush(kInk);
+        p.drawEllipse(body.center(), u(6), u(6)); // lens
+        p.setBrush(accent);
+        p.drawEllipse(QPointF(body.right() + u(4), body.top() + u(2)), u(2.5), u(2.5)); // flash
+        QString txt = QString::number(nav.cameraDistance) + QStringLiteral(" m");
+        if (nav.cameraLimit > 0)
+            txt += QStringLiteral("  ") + QString::number(nav.cameraLimit);
+        paintText(p, QRectF(body.right() + u(14), cam.top(), cam.right() - body.right() - u(20), cam.height()),
+                  txt, 22, kText, true, Qt::AlignLeft | Qt::AlignVCenter);
+    }
     if (!nav.limit)
         return;
     const bool american = nav.speedUnit == tr("mph");
@@ -1013,7 +1354,7 @@ void CarScreen::paintDash(QImage *image)
     const QRectF where = buttonRect(WhereTo);
     if (!where.isEmpty()) {
         box(p, where, pressing(WhereTo) ? kPressed : kCard, where.height() / 2);
-        paintLoupe(p, QPointF(where.left() + u(38), where.center().y()), kBrass);
+        paintLoupe(p, QPointF(where.left() + u(38), where.center().y()), m_accent);
         paintText(p, where.adjusted(u(68), 0, -u(12), 0), tr("Where to?"), 26, kText, true);
         paintSpeak(p, kCard);
     }
@@ -1124,11 +1465,15 @@ void CarScreen::paintMaps(QImage *image)
                 horn.lineTo(c + QPointF(-u(19), u(6)));
                 horn.closeSubpath();
                 p.drawPath(horn);
-                p.setPen(QPen(m_navigator->voice() ? kText : kRed, u(3.5), Qt::SolidLine, Qt::RoundCap));
+                // Three states: off (red X), speak without street names (one wave),
+                // speak with street names (two waves).
+                const bool speaks = m_navigator->voice();
+                p.setPen(QPen(speaks ? kText : kRed, u(3.5), Qt::SolidLine, Qt::RoundCap));
                 p.setBrush(Qt::NoBrush);
-                if (m_navigator->voice()) {
+                if (speaks) {
                     p.drawArc(QRectF(c.x() - u(6), c.y() - u(8), u(16), u(16)), -50 * 16, 100 * 16);
-                    p.drawArc(QRectF(c.x() - u(12), c.y() - u(15), u(30), u(30)), -50 * 16, 100 * 16);
+                    if (m_navigator->sayStreets()) // the farther wave means the names are spoken too
+                        p.drawArc(QRectF(c.x() - u(12), c.y() - u(15), u(30), u(30)), -50 * 16, 100 * 16);
                 } else {
                     p.drawLine(c + QPointF(u(6), -u(7)), c + QPointF(u(20), u(7)));
                     p.drawLine(c + QPointF(u(20), -u(7)), c + QPointF(u(6), u(7)));
@@ -1138,10 +1483,10 @@ void CarScreen::paintMaps(QImage *image)
         case WhereTo:
             box(p, h.rect, pressed ? kPressed : kCard, qMin(h.rect.width(), h.rect.height()) / 2);
             if (h.rect.width() < u(100)) {
-                paintLoupe(p, c, kBrass);
+                paintLoupe(p, c, m_accent);
                 break;
             }
-            paintLoupe(p, QPointF(h.rect.left() + u(43), c.y()), kBrass);
+            paintLoupe(p, QPointF(h.rect.left() + u(43), c.y()), m_accent);
             paintText(p, h.rect.adjusted(u(72), 0, -u(16), 0), tr("Where to?"), 28, kText, true);
             break;
         case Speak: paintSpeak(p, kCard); break;
@@ -1209,17 +1554,38 @@ void CarScreen::paintPlan(QImage *image)
         paintText(p, QRectF(r.left() + u(18), r.top() + u(6), u(190), u(38)), o.minutes, 28, chosen ? kGreen : kText, true);
         paintText(p, QRectF(r.right() - u(130), r.top() + u(6), u(114), u(38)), o.distance, 22, kText, false,
                   Qt::AlignRight | Qt::AlignVCenter);
-        paintText(p, QRectF(r.left() + u(18), r.top() + u(42), r.width() - u(34), u(28)),
+        const double delayW = o.delay.isEmpty() ? 0 : u(132);
+        paintText(p, QRectF(r.left() + u(18), r.top() + u(42), r.width() - u(34) - delayW, u(28)),
                   o.via.isEmpty() ? QString() : tr("via %1").arg(o.via), 18, kDim);
+        if (!o.delay.isEmpty()) { // how much current traffic adds, in red with a little jam glyph
+            const QColor jam(0xe0, 0x3b, 0x2f);
+            const QRectF dz(r.right() - u(18) - delayW, r.top() + u(42), delayW, u(28));
+            const QRectF icon(dz.left(), dz.center().y() - u(8), u(16), u(16));
+            p.setPen(Qt::NoPen);
+            p.setBrush(jam);
+            for (int b = 0; b < 3; ++b) // three stacked bars, like a queue of cars
+                p.drawRoundedRect(QRectF(icon.left(), icon.top() + b * u(6), u(16), u(3)), u(1.5), u(1.5));
+            paintText(p, QRectF(dz.left() + u(24), dz.top(), dz.width() - u(24), dz.height()),
+                      o.delay, 20, jam, true, Qt::AlignLeft | Qt::AlignVCenter);
+        }
     }
     const bool ready = !plan.options.isEmpty();
     const QRectF start = buttonRect(StartRoute);
-    box(p, start, !ready ? kCard : pressing(StartRoute) ? kBrass.darker(130) : kBrass, start.height() / 2);
+    box(p, start, !ready ? kCard : pressing(StartRoute) ? m_accent.darker(130) : m_accent, start.height() / 2);
     paintText(p, start, plan.asStop ? tr("Add stop") : tr("Start"), 30, ready ? kInk : kFaint, true, Qt::AlignCenter);
     const QRectF other = buttonRect(SwitchPlan);
     if (!other.isEmpty()) {
         box(p, other, pressing(SwitchPlan) ? kPressed : kCard, other.height() / 2);
         paintText(p, other, plan.asStop ? tr("Go here instead") : tr("Add as a stop"), 23, kText, true, Qt::AlignCenter);
+    }
+    if (!plan.trafficStatus.isEmpty()) { // small toast over the map while we ask Google
+        const QRectF pill(area.right() - u(292), area.top() + u(28), u(276), u(40));
+        box(p, pill, kCard, pill.height() / 2);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0xe8, 0x82, 0x0c)); // amber dot: working
+        p.drawEllipse(QPointF(pill.left() + u(24), pill.center().y()), u(7), u(7));
+        paintText(p, QRectF(pill.left() + u(42), pill.top(), pill.width() - u(52), pill.height()),
+                  plan.trafficStatus, 19, kText, false, Qt::AlignLeft | Qt::AlignVCenter);
     }
 }
 
@@ -1244,7 +1610,7 @@ void CarScreen::paintRow(QPainter &p, const QRectF &r, bool pressed, const QColo
     const QRectF text = r.adjusted(u(66), u(6), -u(right.isEmpty() ? 16 : 120), -u(6));
     paintText(p, detail.isEmpty() ? text : QRectF(text.left(), text.top(), text.width(), u(32)), name, 25, kText, true);
     paintText(p, QRectF(text.left(), text.top() + u(31), text.width(), u(27)), detail, 19, kDim);
-    paintText(p, QRectF(r.right() - u(116), r.top(), u(100), r.height()), right, 21, kBrass, true, Qt::AlignRight | Qt::AlignVCenter);
+    paintText(p, QRectF(r.right() - u(116), r.top(), u(100), r.height()), right, 21, m_accent, true, Qt::AlignRight | Qt::AlignVCenter);
 }
 
 void CarScreen::paintPlaces(QPainter &p)
@@ -1253,7 +1619,7 @@ void CarScreen::paintPlaces(QPainter &p)
     paintHeader(p, QString());
     const QRectF field = buttonRect(SearchField);
     box(p, field, pressing(SearchField) ? kPressed : kPanel, field.height() / 2);
-    paintLoupe(p, QPointF(field.left() + u(36), field.center().y()), kBrass);
+    paintLoupe(p, QPointF(field.left() + u(36), field.center().y()), m_accent);
     paintText(p, field.adjusted(u(66), 0, -u(16), 0), navigating() ? tr("Search for a stop") : tr("Where to?"), 25, kDim, true);
     paintSpeak(p, kPanel);
 
@@ -1271,7 +1637,7 @@ void CarScreen::paintPlaces(QPainter &p)
         const QString kind = place.value(QStringLiteral("kind")).toString();
         const QString name = place.value(QStringLiteral("name")).toString();
         const bool named = kind == QLatin1String("home") || kind == QLatin1String("work");
-        paintRow(p, buttonRect(Button(Place0 + i)), pressing(Button(Place0 + i)), named ? kBrass : kFaint,
+        paintRow(p, buttonRect(Button(Place0 + i)), pressing(Button(Place0 + i)), named ? m_accent : kFaint,
                  !named ? name : kind == QLatin1String("home") ? tr("Home") : tr("Work"),
                  named ? name : place.value(QStringLiteral("detail")).toString(), QString());
     }
@@ -1305,7 +1671,7 @@ void CarScreen::paintKeyboard(QPainter &p)
         else if (h.button == DoSearch) {
             label = tr("Search");
             if (h.enabled) {
-                fill = kBrass;
+                fill = m_accent;
                 ink = kInk;
             }
         } else
@@ -1338,7 +1704,7 @@ void CarScreen::paintSpeak(QPainter &p, const QColor &fill)
     if (r.isEmpty())
         return;
     box(p, r, pressing(Speak) ? kPressed : fill, r.height() / 2);
-    paintMicrophone(p, r.center(), r.height() * 0.5, kBrass);
+    paintMicrophone(p, r.center(), r.height() * 0.5, m_accent);
 }
 
 void CarScreen::paintVoice(QPainter &p)
@@ -1353,9 +1719,9 @@ void CarScreen::paintVoice(QPainter &p)
         const qreal r = u(78 + 24 * qBound(0.0, m_voiceLevel, 1.0));
         p.drawEllipse(c, r, r);
     }
-    p.setBrush(pressing(Speak) ? kPressed : listening ? kBrass : kPanel);
+    p.setBrush(pressing(Speak) ? kPressed : listening ? m_accent : kPanel);
     p.drawEllipse(c, u(72), u(72));
-    paintMicrophone(p, c, u(72), listening ? kInk : m_voice == Voice::Idle ? kBrass : kFaint);
+    paintMicrophone(p, c, u(72), listening ? kInk : m_voice == Voice::Idle ? m_accent : kFaint);
 
     const QString what = m_voiceFailed ? m_voiceText
                          : m_voice == Voice::Thinking ? tr("Thinking…")
@@ -1365,7 +1731,7 @@ void CarScreen::paintVoice(QPainter &p)
     const QString more = m_voiceFailed ? tr("Tap the microphone to try again")
                          : !m_voiceText.isEmpty() ? m_voiceText
                          : listening ? tr("“Gas station”, “take me home” or a name and town") : QString();
-    paintText(p, text.translated(0, u(44)), more, 22, m_voiceFailed || m_voiceText.isEmpty() ? kDim : kBrass, false, Qt::AlignCenter);
+    paintText(p, text.translated(0, u(44)), more, 22, m_voiceFailed || m_voiceText.isEmpty() ? kDim : m_accent, false, Qt::AlignCenter);
 }
 
 void CarScreen::paintResults(QPainter &p)
@@ -1476,7 +1842,7 @@ void CarScreen::paintArt(QPainter &p, const QRectF &r)
     p.setPen(Qt::NoPen);
     p.setBrush(kInk);
     p.drawEllipse(c, r.width() * 0.36, r.width() * 0.36);
-    p.setBrush(kBrass);
+    p.setBrush(m_accent);
     p.drawEllipse(c, r.width() * 0.12, r.width() * 0.12);
     p.setBrush(kInk);
     p.drawEllipse(c, r.width() * 0.025, r.width() * 0.025);
@@ -1496,7 +1862,7 @@ void CarScreen::paintControl(QPainter &p, Button b)
     const qreal r = qMin(h->rect.width(), h->rect.height()) / 2 - u(4);
     p.setPen(Qt::NoPen);
     if (main && h->enabled) {
-        p.setBrush(pressed ? kBrass.darker(130) : kBrass);
+        p.setBrush(pressed ? m_accent.darker(130) : m_accent);
         p.drawEllipse(c, r, r);
     } else if (pressed) {
         p.setBrush(QColor(255, 255, 255, 45));

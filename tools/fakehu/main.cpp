@@ -4,10 +4,12 @@
 // coachman-fakehu: a pretend car on your PC. Listens on TCP (default 5288),
 // lets Coachman (on the phone, or coachman-phone on the PC) connect, runs the
 // full Android Auto handshake and acknowledges video. Optionally writes the
-// received H.264 to a file you can play with `ffplay out.h264`,
-// and the sound to one for `ffplay -f s16le -ar 48000 -ac 2 out.pcm`.
+// received H.264 to a file you can play with `ffplay out.h264`, the music to one
+// for `ffplay -f s16le -ar 48000 -ac 2 out.pcm`, and (separately) the spoken
+// directions for `ffplay -f s16le -ar 16000 -ac 1 speech.pcm` — so you can hear
+// whether the music was turned down while the directions played.
 //
-//   coachman-fakehu [--port 5288] [--save out.h264] [--save-audio out.pcm] [--reject-cert] [--720p|--1080p]
+//   coachman-fakehu [--port 5288] [--save out.h264] [--save-audio out.pcm] [--save-speech speech.pcm] [--reject-cert] [--720p|--1080p]
 #include "FakeHeadUnit.h"
 
 #include "coachman/Ids.h"
@@ -42,7 +44,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     uint16_t port = kWirelessDefaultPort;
-    std::string savePath, audioPath;
+    std::string savePath, audioPath, speechPath;
     FakeHeadUnit::Options opt;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -52,6 +54,8 @@ int main(int argc, char **argv)
             savePath = argv[++i];
         else if (a == "--save-audio" && i + 1 < argc)
             audioPath = argv[++i];
+        else if (a == "--save-speech" && i + 1 < argc)
+            speechPath = argv[++i];
         else if (a == "--reject-cert")
             opt.rejectPhoneCertificate = true;
         else if (a == "--720p")
@@ -59,7 +63,7 @@ int main(int argc, char **argv)
         else if (a == "--1080p")
             opt.resolution = kRes1080p;
         else {
-            std::fprintf(stderr, "usage: %s [--port N] [--save out.h264] [--save-audio out.pcm] [--reject-cert] [--720p|--1080p]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--port N] [--save out.h264] [--save-audio out.pcm] [--save-speech speech.pcm] [--reject-cert] [--720p|--1080p]\n", argv[0]);
             return 2;
         }
     }
@@ -105,6 +109,11 @@ int main(int argc, char **argv)
             sound.open(audioPath, std::ios::binary | std::ios::trunc);
             hu.setAudioSink([&](const uint8_t *d, size_t n) { sound.write(reinterpret_cast<const char *>(d), long(n)); });
         }
+        std::ofstream speech;
+        if (!speechPath.empty()) {
+            speech.open(speechPath, std::ios::binary | std::ios::trunc);
+            hu.setSpeechSink([&](const uint8_t *d, size_t n) { speech.write(reinterpret_cast<const char *>(d), long(n)); });
+        }
         hu.start();
 
         int lastFrames = 0;
@@ -134,6 +143,10 @@ int main(int argc, char **argv)
         }
         if (save.is_open())
             std::printf("video saved to %s (play it with: ffplay %s)\n", savePath.c_str(), savePath.c_str());
+        if (sound.is_open())
+            std::printf("music saved to %s (play it with: ffplay -f s16le -ar 48000 -ac 2 %s)\n", audioPath.c_str(), audioPath.c_str());
+        if (speech.is_open())
+            std::printf("speech saved to %s (play it with: ffplay -f s16le -ar 16000 -ac 1 %s)\n", speechPath.c_str(), speechPath.c_str());
         std::printf("phone disconnected (%d frames received)%s%s\n", hu.stats().frames,
                     hu.stats().error.empty() ? "" : " — ", hu.stats().error.c_str());
         ::close(fd);

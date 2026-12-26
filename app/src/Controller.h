@@ -10,6 +10,7 @@
 #include "coachman/SpeechPlayer.h"
 #include "coachman/WirelessBootstrap.h"
 
+#include <QColor>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QObject>
@@ -31,6 +32,7 @@ class PhoneSpeaker;
 class QGeoPositionInfoSource;
 class QNetworkAccessManager;
 class QTcpSocket;
+class Telephony;
 class UsbLink;
 class VideoSource;
 class VoiceSearch;
@@ -62,10 +64,16 @@ class Controller : public QObject
     // False while wireless Android Auto is left out of the app (COACHMAN_WIRELESS).
     Q_PROPERTY(bool wirelessAvailable READ wirelessAvailable CONSTANT)
     Q_PROPERTY(bool wiredEnabled READ wiredEnabled WRITE setWiredEnabled NOTIFY settingsChanged)
+    // Keep trying to connect to the remembered car over Bluetooth whenever it is in range.
+    Q_PROPERTY(bool autoConnect READ autoConnect WRITE setAutoConnect NOTIFY settingsChanged)
+    // The name of that remembered car, empty until the first manual wireless connection.
+    Q_PROPERTY(QString autoConnectDevice READ autoConnectDevice NOTIFY settingsChanged)
     Q_PROPERTY(bool usbSwitchMode READ usbSwitchMode WRITE setUsbSwitchMode NOTIFY settingsChanged)
     // Music plays in the car instead of on the phone while connected.
     Q_PROPERTY(bool menuAtBottom READ menuAtBottom WRITE setMenuAtBottom NOTIFY settingsChanged)
     Q_PROPERTY(bool mapOnHome READ mapOnHome WRITE setMapOnHome NOTIFY settingsChanged)
+    // The accent colour of the car screen, bound to the phone's ambience from QML.
+    Q_PROPERTY(QColor carAccent READ carAccent WRITE setCarAccent NOTIFY settingsChanged)
     Q_PROPERTY(bool carSound READ carSound WRITE setCarSound NOTIFY settingsChanged)
     Q_PROPERTY(bool carMicrophone READ carMicrophone WRITE setCarMicrophone NOTIFY settingsChanged)
     Q_PROPERTY(QString wiredState READ wiredState NOTIFY wiredStateChanged)
@@ -100,12 +108,17 @@ public:
     bool wirelessAvailable() const;
     bool wiredEnabled() const;
     void setWiredEnabled(bool on);
+    bool autoConnect() const;
+    void setAutoConnect(bool on);
+    QString autoConnectDevice() const;
     bool usbSwitchMode() const;
     void setUsbSwitchMode(bool on);
     bool menuAtBottom() const;
     void setMenuAtBottom(bool on);
     bool mapOnHome() const;
     void setMapOnHome(bool on);
+    QColor carAccent() const;
+    void setCarAccent(const QColor &c);
     bool carSound() const;
     void setCarSound(bool on);
     bool carMicrophone() const;
@@ -183,12 +196,15 @@ private:
     bool writeCertFiles(const QByteArray &cert, const QByteArray &key); // key empty => cert is combined PEM
     void writeToHeadUnit(const coachman::Bytes &bytes);
     void closeHeadUnitLink();
+    void teardown(); // the cleanup shared by stop() and the internal re-connects
+    void tryAutoConnect(); // called from onTick to reach the remembered car
     void endSession();
     void onSessionState(coachman::PhoneSession::State s);
     void onVideoFocus(bool focused);
     void startSound();
     void startSpeech(const coachman::AudioConfig &config);
     void speak(const QString &text);
+    void chime(); // a short discreet tone to the car speech channel (speed-camera warning)
     void startVoice();
     void dropVoice(); // the screen it was for is gone
     void soundAfterVoice(); // the driver is done speaking
@@ -223,6 +239,7 @@ private:
     QThreadPool m_voicePool; // one thread: the voice is not made for more
     PhoneSpeaker *m_speaker;
     VoiceSearch *m_voice;
+    Telephony *m_telephony = nullptr;
     bool m_voiceListens = false; // so nothing else may sound
     bool m_voicePaused = false;  // the music, which goes on after it
     bool m_voiceFocus = false;   // the car's sound was taken for it
@@ -247,4 +264,8 @@ private:
     int m_framesDropped = 0;
     int m_ticks = 0;
     bool m_awake = false;
+    QString m_preferredDevice;      // BlueZ path of the car to auto-connect to, from settings
+    bool m_autoAttempting = false;  // an auto-connect ConnectProfile is in flight
+    bool m_autoPaused = false;      // the user pressed Stop: no auto-connect until they reconnect
+    int m_lastAutoTry = 0;          // tick of the last attempt, to space them out
 };

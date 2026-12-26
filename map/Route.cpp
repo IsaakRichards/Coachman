@@ -74,7 +74,8 @@ Turn turnOf(const QString &type, const QString &modifier)
     return modifier == QLatin1String("right") ? Turn::Right : Turn::Straight;
 }
 
-QString describe(const RouteStep &s, const QString &towards)
+// The manoeuvre alone, with no road name ("Turn left").
+QString maneuverText(const RouteStep &s)
 {
     QString text;
     switch (s.turn) {
@@ -93,12 +94,32 @@ QString describe(const RouteStep &s, const QString &towards)
     case Turn::KeepLeft: text = tr("Keep left"); break;
     case Turn::KeepRight: text = tr("Keep right"); break;
     case Turn::Roundabout:
-        text = s.exit > 0 ? tr("At the roundabout, take exit %1").arg(s.exit) : tr("Enter the roundabout");
+        // Spell the exit as a word so it is spoken with correct grammar in each language
+        // (a bare number like "1." is read wrong — e.g. Czech "jedním" instead of "prvním").
+        switch (s.exit) {
+        case 0: text = tr("Enter the roundabout"); break;
+        case 1: text = tr("At the roundabout, take the first exit"); break;
+        case 2: text = tr("At the roundabout, take the second exit"); break;
+        case 3: text = tr("At the roundabout, take the third exit"); break;
+        case 4: text = tr("At the roundabout, take the fourth exit"); break;
+        case 5: text = tr("At the roundabout, take the fifth exit"); break;
+        case 6: text = tr("At the roundabout, take the sixth exit"); break;
+        default: text = tr("At the roundabout, take exit %1").arg(s.exit); break; // rare
+        }
         break;
     case Turn::Arrive: return s.stop ? tr("Arrive at your stop") : tr("Arrive at your destination");
     }
     if (!s.exitName.isEmpty())
         text = tr("Take exit %1").arg(s.exitName);
+    return text;
+}
+
+// The manoeuvre with the road it leads onto, or towards a destination.
+QString describe(const RouteStep &s, const QString &towards)
+{
+    const QString text = maneuverText(s);
+    if (s.turn == Turn::Arrive)
+        return text;
     if (!s.road.isEmpty())
         return tr("%1 onto %2").arg(text, s.road);
     return towards.isEmpty() ? text : tr("%1 towards %2").arg(text, towards);
@@ -192,6 +213,7 @@ static Route routeFromOsrm(const QJsonObject &route)
                                        || type == QLatin1String("notification") || type == QLatin1String("continue")));
             if (quiet && !r.steps.isEmpty())
                 continue;
+            s.textPlain = maneuverText(s);
             s.text = describe(s, o.value(QStringLiteral("destinations")).toString().section(QLatin1Char(','), 0, 0));
             r.steps.append(s);
         }
@@ -236,6 +258,14 @@ int Route::limitAt(double metres) const
         limit = l.second;
     }
     return limit;
+}
+
+int Route::congestionAt(double metres) const
+{
+    for (const Congestion &c : congestion)
+        if (metres >= c.from && metres < c.to)
+            return c.level;
+    return 0;
 }
 
 QByteArray Route::shape(double from, double to) const

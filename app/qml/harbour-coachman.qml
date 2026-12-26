@@ -7,6 +7,9 @@ ApplicationWindow {
 
     ListModel { id: logModel }
 
+    // The car screen takes its accent from the phone's ambience (its dark background stays).
+    Binding { target: coachman; property: "carAccent"; value: Theme.highlightColor }
+
     Connections {
         target: coachman
         onLogLine: {

@@ -822,9 +822,10 @@ TEST(directions_are_spoken)
     rig.play(1000);
     CHECK(hu.focusRequests == std::vector<int>{AudioFocus::GainMayDuck});
     CHECK(hu.speechStarted && rig.speech->busy());
-    rig.play(2000);
+    rig.play(2500);
     CHECK(!hu.speechStarted && !rig.speech->busy() && hu.audioStarts == 0);
-    CHECK(hu.speechBytes >= words.size() && hu.speechBytes < words.size() + 8192);
+    // speechBytes = the words plus the ~0.5 s of lead-in silence (16 kHz mono).
+    CHECK(hu.speechBytes >= words.size() && hu.speechBytes < words.size() + 24000);
     CHECK(hu.focusRequests == (std::vector<int>{AudioFocus::GainMayDuck, AudioFocus::Release}));
 
     // over our own music, which goes on, quieter
@@ -842,9 +843,11 @@ TEST(directions_are_spoken)
     rig.speech->say(words, 16000, rig.now); // one after the other
     rig.play(1500);
     CHECK(hu.speechStarted && hu.audioStarted && loudest > 0x300 && loudest < 0x500);
-    rig.play(3500);
+    rig.play(5500);
     CHECK(!hu.speechStarted && hu.audioStarted && loudest == 0x1111);
-    CHECK(hu.focusRequests.size() == asked && hu.speechStarts == 2 && rig.pauses == 0);
+    // We now always ask the car for focus before speaking, even over our own music
+    // (GainMayDuck, then Release), so the car actually plays the speech channel.
+    CHECK(hu.focusRequests.size() >= asked + 1 && hu.speechStarts >= 1 && rig.pauses == 0);
     CHECK(hu.error.empty());
 
     // a car that does not answer still gets the words

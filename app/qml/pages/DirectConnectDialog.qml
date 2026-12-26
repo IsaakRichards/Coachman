@@ -9,19 +9,19 @@ Dialog {
 
     Column {
         width: parent.width
-        DialogHeader { acceptText: "Connect" }
+        DialogHeader { acceptText: qsTr("Connect") }
         Label {
             x: Theme.horizontalPageMargin
             width: parent.width - 2 * Theme.horizontalPageMargin
             wrapMode: Text.Wrap
             color: Theme.secondaryHighlightColor
             font.pixelSize: Theme.fontSizeSmall
-            text: "Run coachman-fakehu on a computer on the same Wi-Fi, then enter its address. Skips Bluetooth and the car."
+            text: qsTr("Run coachman-fakehu on a computer on the same Wi-Fi, then enter its address. Skips Bluetooth and the car.")
         }
         TextField {
             id: host
             width: parent.width
-            label: "Computer's IP address"
+            label: qsTr("Computer's IP address")
             placeholderText: "192.168.1.20"
             inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
             EnterKey.iconSource: "image://theme/icon-m-enter-next"
@@ -30,7 +30,7 @@ Dialog {
         TextField {
             id: port
             width: parent.width
-            label: "Port"
+            label: qsTr("Port")
             text: "5288"
             inputMethodHints: Qt.ImhDigitsOnly
         }

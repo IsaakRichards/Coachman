@@ -11,6 +11,7 @@
 #include "Task.h"
 #include "UsbLink.h"
 #include "VideoSource.h"
+#include "Telephony.h"
 #include "VoiceSearch.h"
 #include "Voice.h"
 #include "WifiJoiner.h"
@@ -25,6 +26,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocale>
 #include <QSaveFile>
 #include <QUrl>
 #include <QGeoPositionInfoSource>
@@ -38,6 +40,9 @@
 #include <QTime>
 #include <QUuid>
 #include <QTimer>
+
+#include <cmath>
+#include <cstdint>
 
 using coachman::Bytes;
 using coachman::PhoneSession;
@@ -101,6 +106,7 @@ Controller::Controller(QObject *parent)
     m_tick->setInterval(1000);
     connect(m_tick, &QTimer::timeout, this, &Controller::onTick);
     m_tick->start();
+    m_preferredDevice = m_settings.value(QStringLiteral("preferredDevice")).toString();
     if (certificateMode() == kPerDeviceCertificate)
         ensurePerDeviceCertificate();
     else if (certificateMode() == kAndroidAutoCertificate)
@@ -110,8 +116,14 @@ Controller::Controller(QObject *parent)
     connect(m_bt, &BluetoothLink::dataReceived, this, &Controller::onBluetoothData);
     connect(m_bt, &BluetoothLink::error, this, [this](const QString &e) {
         log(e);
-        if (!m_session)
-            setStatus(QStringLiteral("Bluetooth connection failed"), false);
+        const bool wasAuto = m_autoAttempting;
+        m_autoAttempting = false; // this attempt is over; onTick may try again later
+        if (m_session)
+            return;
+        if (wasAuto) // the car was simply not there: stay quietly idle, don't alarm the user
+            setStatus(haveCertificate() ? tr("Ready") : tr("Add a phone certificate in Settings"), false);
+        else
+            setStatus(tr("Bluetooth connection failed"), false);
     });
 
     connect(m_wifiJoiner, &WifiJoiner::progress, this, &Controller::log);
@@ -132,7 +144,7 @@ Controller::Controller(QObject *parent)
                 if (m_transport != Transport::Tcp && m_session)
                     return;
                 if (!m_session || m_session->state() != PhoneSession::State::Closed)
-                    setStatus(QStringLiteral("Connection lost"), false);
+                    setStatus(tr("Connection lost"), false);
                 endSession();
             });
 
@@ -163,6 +175,7 @@ Controller::Controller(QObject *parent)
     m_screen->setMapOnHome(mapOnHome());
     connect(m_navigator, &Navigator::logLine, this, &Controller::log);
     connect(m_navigator, &Navigator::speak, this, &Controller::speak);
+    connect(m_navigator, &Navigator::cameraAlert, this, &Controller::chime);
     connect(m_screen, &CarScreen::voiceStart, this, &Controller::startVoice);
     connect(m_screen, &CarScreen::voiceFinish, m_voice, &VoiceSearch::finishNow);
     connect(m_screen, &CarScreen::voiceCancel, m_voice, &VoiceSearch::cancel);
@@ -180,6 +193,47 @@ Controller::Controller(QObject *parent)
         case VoiceSearch::State::Thinking: m_screen->setVoice(CarScreen::Voice::Thinking); break;
         }
     });
+
+    // Phone calls: oFono drives them, the car screen shows and controls them.
+    m_telephony = new Telephony(this);
+    const auto pushCall = [this] {
+        CarScreen::Call s = CarScreen::Call::None;
+        switch (m_telephony->state()) {
+        case Telephony::State::None: s = CarScreen::Call::None; break;
+        case Telephony::State::Incoming: s = CarScreen::Call::Incoming; break;
+        case Telephony::State::Dialing: s = CarScreen::Call::Dialing; break;
+        case Telephony::State::Active: s = CarScreen::Call::Active; break;
+        }
+        m_screen->setCall(s, m_telephony->name(), m_telephony->number(), m_telephony->muted());
+    };
+    connect(m_telephony, &Telephony::changed, this, pushCall);
+    connect(m_telephony, &Telephony::ticked, this, [this] { m_screen->setCallSeconds(m_telephony->seconds()); });
+    connect(m_telephony, &Telephony::logLine, this, &Controller::log);
+    connect(m_screen, &CarScreen::answerCall, m_telephony, &Telephony::answer);
+    connect(m_screen, &CarScreen::rejectCall, m_telephony, &Telephony::hangup);
+    connect(m_screen, &CarScreen::hangUpCall, m_telephony, &Telephony::hangup);
+    connect(m_screen, &CarScreen::toggleCallMute, m_telephony, &Telephony::toggleMute);
+    connect(m_screen, &CarScreen::dialNumber, m_telephony, &Telephony::dial);
+    connect(m_screen, &CarScreen::phoneOpened, this, [this] { m_usb->fetchContacts(); });
+    connect(m_usb, &UsbLink::contactsLoaded, this, [this](const QVector<UsbLink::Contact> &cs) {
+        QVector<Telephony::ContactRec> recs;
+        for (const UsbLink::Contact &c : cs)
+            recs.append({c.name, c.number, c.favorite, c.primary});
+        m_telephony->setContacts(recs);
+        QVector<CarScreen::Contact> favs;
+        for (const Telephony::Entry &e : m_telephony->favorites())
+            favs.append({e.name, e.number});
+        m_screen->setFavorites(favs);
+    });
+    // The dial pad: find contacts matching what is typed and show them on the Phone page.
+    connect(m_screen, &CarScreen::dialQueryChanged, this, [this](const QString &q) {
+        QVector<CarScreen::Contact> matches;
+        for (const Telephony::Entry &e : m_telephony->search(q))
+            matches.append({e.name, e.number});
+        m_screen->setContactMatches(matches);
+    });
+    // Load the phonebook once at startup too, so an incoming call can show the caller's name.
+    QTimer::singleShot(3000, this, [this] { m_usb->fetchContacts(); });
     m_speechTimer->setInterval(20);
     m_speechTimer->setTimerType(Qt::PreciseTimer);
     connect(m_speechTimer, &QTimer::timeout, this, [this] {
@@ -205,7 +259,7 @@ Controller::Controller(QObject *parent)
             log(QStringLiteral("Bluetooth profile not registered: ") + err);
     });
 
-    setStatus(haveCertificate() ? QStringLiteral("Ready") : QStringLiteral("Add a phone certificate in Settings"), false);
+    setStatus(haveCertificate() ? tr("Ready") : tr("Add a phone certificate in Settings"), false);
 }
 
 Controller::~Controller()
@@ -281,6 +335,32 @@ void Controller::onTick()
     }
     if (m_awake && m_ticks % 30 == 0)
         keepAwake(true); // it lapses after a minute
+    if (m_ticks - m_lastAutoTry >= 12) // reach for the remembered car about every 12 s
+        tryAutoConnect();
+}
+
+void Controller::tryAutoConnect()
+{
+    if (!wirelessAvailable() || !autoConnect() || m_autoPaused)
+        return;
+    if (m_autoAttempting || m_busy || m_session || m_transport != Transport::None)
+        return;
+    if (!haveCertificate() || m_preferredDevice.isEmpty())
+        return;
+    bool known = false; // only if the car is still paired with the phone
+    for (const QVariant &v : m_bt->pairedDevices())
+        if (v.toMap().value(QStringLiteral("path")).toString() == m_preferredDevice) {
+            known = true;
+            break;
+        }
+    if (!known)
+        return;
+    m_lastAutoTry = m_ticks;
+    m_autoAttempting = true;
+    log(QStringLiteral("Auto-connect: reaching for the car over Bluetooth"));
+    if (m_status == tr("Ready")) // a gentle hint, without the busy spinner
+        setStatus(tr("Looking for the car…"), false);
+    m_bt->connectTo(m_preferredDevice);
 }
 
 void Controller::setStatus(const QString &status, bool busy)
@@ -323,7 +403,7 @@ void Controller::setCertificateMode(int mode)
     if (mode == certificateMode())
         return;
     if (mode == kPerDeviceCertificate && !ensurePerDeviceCertificate()) {
-        setStatus(QStringLiteral("Could not create this phone's certificate"), false);
+        setStatus(tr("Could not create this phone's certificate"), false);
         return;
     }
     m_settings.setValue(QStringLiteral("certificateMode"), mode);
@@ -542,7 +622,7 @@ void Controller::downloadAndroidAutoCertificate(const QString &version)
                 log(QStringLiteral("Android Auto certificate ready (%1).").arg(info));
                 emit settingsChanged();
                 if (!m_busy && certificateMode() == kAndroidAutoCertificate)
-                    setStatus(QStringLiteral("Ready"), false);
+                    setStatus(tr("Ready"), false);
             } else {
                 log(QStringLiteral("Downloaded certificate rejected: ") + info);
             }
@@ -620,7 +700,7 @@ bool Controller::generateTestCertificate()
     setKeyPath(keyFile);
     log(QStringLiteral("Made a self-signed test certificate (works with the test head unit; real cars will refuse it)"));
     if (!m_busy)
-        setStatus(QStringLiteral("Ready"), false);
+        setStatus(tr("Ready"), false);
     return true;
 }
 
@@ -689,7 +769,7 @@ bool Controller::useCombinedPemFile(const QString &path)
     if (checkCertificate(&info)) {
         log(QStringLiteral("Loaded certificate from %1 (%2)").arg(p, info));
         if (!m_busy)
-            setStatus(QStringLiteral("Ready"), false);
+            setStatus(tr("Ready"), false);
         return true;
     }
     log(QStringLiteral("That file is not a usable certificate + key: ") + info);
@@ -723,7 +803,7 @@ void Controller::downloadCertificate(const QString &certUrlIn, const QString &ke
             if (writeCertFiles(cert, QByteArray()) && checkCertificate(&info)) {
                 log(QStringLiteral("Certificate loaded (%1). Fingerprint checks happen when you connect.").arg(info));
                 if (!m_busy)
-                    setStatus(QStringLiteral("Ready"), false);
+                    setStatus(tr("Ready"), false);
             } else {
                 log(QStringLiteral("The downloaded file is not a usable certificate + key: ") + info);
             }
@@ -743,7 +823,7 @@ void Controller::downloadCertificate(const QString &certUrlIn, const QString &ke
             if (writeCertFiles(cert, keyReply->readAll()) && checkCertificate(&info)) {
                 log(QStringLiteral("Certificate and key loaded (%1).").arg(info));
                 if (!m_busy)
-                    setStatus(QStringLiteral("Ready"), false);
+                    setStatus(tr("Ready"), false);
             } else {
                 log(QStringLiteral("Downloaded files are not a usable certificate + key: ") + info);
             }
@@ -761,23 +841,36 @@ void Controller::connectWireless(const QString &devicePath)
     if (!wirelessAvailable())
         return;
     if (!haveCertificate()) {
-        setStatus(QStringLiteral("Add a phone certificate in Settings"), false);
+        setStatus(tr("Add a phone certificate in Settings"), false);
         return;
     }
-    stop();
-    setStatus(QStringLiteral("Calling the car over Bluetooth"), true);
+    teardown();
+    // Remember this car so it can be reached automatically from now on, and lift any pause.
+    m_autoPaused = false;
+    if (m_preferredDevice != devicePath) {
+        m_preferredDevice = devicePath;
+        m_settings.setValue(QStringLiteral("preferredDevice"), devicePath);
+        for (const QVariant &v : m_bt->pairedDevices()) {
+            const QVariantMap d = v.toMap();
+            if (d.value(QStringLiteral("path")).toString() == devicePath)
+                m_settings.setValue(QStringLiteral("preferredDeviceName"), d.value(QStringLiteral("name")));
+        }
+        emit settingsChanged();
+    }
+    setStatus(tr("Calling the car over Bluetooth"), true);
     m_bt->connectTo(devicePath);
 }
 
 void Controller::onBluetoothConnected(const QString &name)
 {
     log(QStringLiteral("Bluetooth link to %1").arg(name));
+    m_autoAttempting = false; // we are in: the retry loop stands down
     if (!haveCertificate()) {
         log(QStringLiteral("Ignoring the car: no phone certificate set"));
         m_bt->close();
         return;
     }
-    setStatus(QStringLiteral("Talking to %1").arg(name), true);
+    setStatus(tr("Talking to %1").arg(name), true);
 
     coachman::WirelessBootstrap::Callbacks cb;
     cb.send = [this](const Bytes &b) {
@@ -787,7 +880,7 @@ void Controller::onBluetoothConnected(const QString &name)
     cb.ready = [this](const coachman::WifiDetails &d) {
         m_wifi = d;
         emit wifiChanged();
-        setStatus(QStringLiteral("Joining the car's Wi-Fi"), true);
+        setStatus(tr("Joining the car's Wi-Fi"), true);
         m_wifiJoiner->join(QString::fromStdString(d.ssid), QString::fromStdString(d.key));
     };
     cb.failed = [this](const std::string &s) { log(QString::fromStdString(s)); };
@@ -805,13 +898,16 @@ void Controller::onWifiJoined(const QString &ipv4)
     log(QStringLiteral("On the car's Wi-Fi as %1").arg(ipv4));
     if (m_bootstrap)
         m_bootstrap->reportWifiResult(0, ipv4.toStdString());
+    // The car's Wi-Fi has no internet; keep the internet on mobile data (the head unit is
+    // still reachable on-link). The root helper does this and logs the routing state.
+    m_usb->fixNetwork(QString::fromStdString(m_wifi.headUnitIp));
     startTcp(QString::fromStdString(m_wifi.headUnitIp), m_wifi.headUnitPort);
 }
 
 void Controller::onWifiFailed(const QString &reason, int status)
 {
     log(reason);
-    setStatus(QStringLiteral("Join \"%1\" by hand, then tap Continue").arg(wifiSsid()), false);
+    setStatus(tr("Join \"%1\" by hand, then tap Continue").arg(wifiSsid()), false);
     Q_UNUSED(status); // reported only if the user gives up; the car may retry on its own
 }
 
@@ -829,16 +925,16 @@ void Controller::continueAfterManualWifi()
 void Controller::connectDirect(const QString &host, int port)
 {
     if (!haveCertificate()) {
-        setStatus(QStringLiteral("Add a phone certificate in Settings"), false);
+        setStatus(tr("Add a phone certificate in Settings"), false);
         return;
     }
-    stop();
+    teardown();
     startTcp(host, quint16(port));
 }
 
 void Controller::startTcp(const QString &host, quint16 port)
 {
-    setStatus(QStringLiteral("Connecting to %1:%2").arg(host).arg(port), true);
+    setStatus(tr("Connecting to %1:%2").arg(host).arg(port), true);
     m_socket->abort();
     m_socket->connectToHost(host, port);
 }
@@ -877,7 +973,7 @@ void Controller::startSession(Transport transport)
     std::string certPem, keyPem, certError;
     if (!loadCertificateMaterial(certPem, keyPem, certError)) {
         log(QStringLiteral("Could not load phone certificate: ") + QString::fromStdString(certError));
-        setStatus(QStringLiteral("Certificate is not usable"), false);
+        setStatus(tr("Certificate is not usable"), false);
         return;
     }
     cfg.certPem = std::move(certPem);
@@ -965,6 +1061,38 @@ void Controller::startSound()
 }
 
 // The car takes speech, for directions.
+void Controller::chime()
+{
+    if ((!m_speech && !m_preview) || m_voiceListens)
+        return;
+    // A soft two-note blip, 16 kHz mono, with short fades so it does not click. Goes down
+    // the car's speech channel, so it ducks the music exactly like a spoken direction.
+    constexpr uint32_t rate = 16000;
+    const double freqs[2] = {1318.5, 1568.0}; // E6, G6
+    Bytes pcm;
+    for (int note = 0; note < 2; ++note) {
+        const int samples = int(rate) * 110 / 1000; // 110 ms each
+        const int fade = int(rate) * 12 / 1000;
+        for (int i = 0; i < samples; ++i) {
+            double env = 1.0;
+            if (i < fade)
+                env = double(i) / fade;
+            else if (i > samples - fade)
+                env = double(samples - i) / fade;
+            const double v = 0.28 * env * std::sin(2.0 * M_PI * freqs[note] * i / rate);
+            const auto s = int16_t(qBound(-1.0, v, 1.0) * 32767);
+            pcm.push_back(uint8_t(s & 0xff));
+            pcm.push_back(uint8_t((s >> 8) & 0xff));
+        }
+    }
+    if (m_speech) {
+        m_speech->say(pcm, rate, m_clock.nsecsElapsed() / 1000);
+        m_speechTimer->start();
+    } else if (m_preview) {
+        m_speaker->play(pcm, rate);
+    }
+}
+
 void Controller::startSpeech(const coachman::AudioConfig &config)
 {
     constexpr auto kSpeech = PhoneSession::Sound::Speech;
@@ -996,8 +1124,9 @@ void Controller::speak(const QString &text)
         bool ok = false;
     };
     const auto words = QSharedPointer<Words>::create();
+    const std::string lang = QLocale().name().left(2).toStdString(); // "cs" picks the Czech voice
     Task::run(&m_voicePool, this,
-              [words, text] { words->ok = coachman::synthesize(text.toStdString(), words->pcm, words->rate); },
+              [words, text, lang] { words->ok = coachman::synthesize(text.toStdString(), lang, words->pcm, words->rate); },
               [this, words] {
                   if (!words->ok) {
                       log(QStringLiteral("The voice failed"));
@@ -1060,6 +1189,19 @@ void Controller::setMapOnHome(bool on)
 {
     m_settings.setValue(QStringLiteral("mapOnHome"), on);
     m_screen->setMapOnHome(on);
+    emit settingsChanged();
+}
+
+QColor Controller::carAccent() const
+{
+    return m_screen ? m_screen->accent() : QColor();
+}
+
+void Controller::setCarAccent(const QColor &c)
+{
+    if (!m_screen || c == m_screen->accent())
+        return;
+    m_screen->setAccent(c); // the dark background stays; only the accent follows the ambience
     emit settingsChanged();
 }
 
@@ -1332,7 +1474,7 @@ void Controller::onSocketClosed()
     log(QStringLiteral("Head unit connection closed"));
     endSession();
     if (m_busy || m_status == QLatin1String("Streaming"))
-        setStatus(QStringLiteral("Disconnected"), false);
+        setStatus(tr("Disconnected"), false);
 }
 
 void Controller::endSession()
@@ -1361,7 +1503,7 @@ void Controller::endSession()
     emit statusChanged();
 }
 
-void Controller::stop()
+void Controller::teardown()
 {
     if (m_session) {
         m_session->requestShutdown();
@@ -1376,8 +1518,15 @@ void Controller::stop()
     m_wifiJoiner->cancel();
     m_bt->close();
     m_bootstrap.reset();
+    m_autoAttempting = false;
     endSession();
-    setStatus(haveCertificate() ? QStringLiteral("Ready") : QStringLiteral("Add a phone certificate in Settings"), false);
+    setStatus(haveCertificate() ? tr("Ready") : tr("Add a phone certificate in Settings"), false);
+}
+
+void Controller::stop()
+{
+    m_autoPaused = true; // the user asked to stop: do not auto-reconnect until they connect again
+    teardown();
 }
 
 void Controller::resumeWired()
@@ -1390,6 +1539,26 @@ bool Controller::wirelessAvailable() const
     return COACHMAN_WIRELESS;
 }
 
+bool Controller::autoConnect() const
+{
+    return m_settings.value(QStringLiteral("autoConnect"), true).toBool();
+}
+
+void Controller::setAutoConnect(bool on)
+{
+    if (on == autoConnect())
+        return;
+    m_settings.setValue(QStringLiteral("autoConnect"), on);
+    if (on)
+        m_autoPaused = false; // turning it on means: try again now
+    emit settingsChanged();
+}
+
+QString Controller::autoConnectDevice() const
+{
+    return m_settings.value(QStringLiteral("preferredDeviceName")).toString();
+}
+
 bool Controller::wiredEnabled() const
 {
     return m_settings.value(QStringLiteral("wiredEnabled"), false).toBool();
@@ -1400,14 +1569,14 @@ void Controller::setWiredEnabled(bool on)
     if (on == wiredEnabled())
         return;
     if (on && !haveCertificate()) {
-        setStatus(QStringLiteral("Add a phone certificate in Settings"), false);
+        setStatus(tr("Add a phone certificate in Settings"), false);
         emit settingsChanged(); // flip the switch back in the UI
         return;
     }
     m_settings.setValue(QStringLiteral("wiredEnabled"), on);
     emit settingsChanged();
     if (!on && m_transport == Transport::Usb)
-        stop();
+        teardown(); // just drop the USB session; don't pause wireless auto-connect
     m_usb->setEnabled(on, usbSwitchMode());
 }
 
@@ -1456,7 +1625,7 @@ void Controller::onUsbCarConnected()
     }
     m_socket->abort();
     log(QStringLiteral("Car connected over USB"));
-    setStatus(QStringLiteral("Car connected over USB"), true);
+    setStatus(tr("Car connected over USB"), true);
     startSession(Transport::Usb);
 }
 
@@ -1472,5 +1641,5 @@ void Controller::onUsbCarDisconnected()
         return;
     log(QStringLiteral("USB link to the car closed"));
     endSession();
-    setStatus(QStringLiteral("Wired: waiting for the car"), false);
+    setStatus(tr("Wired: waiting for the car"), false);
 }

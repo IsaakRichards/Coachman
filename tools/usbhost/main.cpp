@@ -5,7 +5,7 @@
 // (running Coachman in wired mode) into a Linux PC and run this; it plays the
 // head unit side just like the car would.
 //
-//   sudo ./coachman-usbhost [--switch VID:PID] [--save got.h264] [--save-audio got.pcm] [--wait 60]
+//   sudo ./coachman-usbhost [--switch VID:PID] [--save got.h264] [--save-audio got.pcm] [--save-speech speech.pcm] [--wait 60]
 //
 // Without --switch it waits for a device that is already an Android accessory
 // (18D1:2D00/2D01), which is how Coachman's "direct" mode shows up.
@@ -145,7 +145,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     uint16_t switchVid = 0, switchPid = 0;
-    std::string savePath, audioPath;
+    std::string savePath, audioPath, speechPath;
     int waitSeconds = 60;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -158,10 +158,12 @@ int main(int argc, char **argv)
             savePath = argv[++i];
         } else if (a == "--save-audio" && i + 1 < argc) {
             audioPath = argv[++i];
+        } else if (a == "--save-speech" && i + 1 < argc) {
+            speechPath = argv[++i];
         } else if (a == "--wait" && i + 1 < argc) {
             waitSeconds = std::atoi(argv[++i]);
         } else {
-            std::fprintf(stderr, "usage: %s [--switch VID:PID] [--save got.h264] [--save-audio got.pcm] [--wait SECONDS]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--switch VID:PID] [--save got.h264] [--save-audio got.pcm] [--save-speech speech.pcm] [--wait SECONDS]\n", argv[0]);
             return 2;
         }
     }
@@ -271,6 +273,11 @@ int main(int argc, char **argv)
         sound.open(audioPath, std::ios::binary | std::ios::trunc);
         hu.setAudioSink([&](const uint8_t *d, size_t n) { sound.write(reinterpret_cast<const char *>(d), long(n)); });
     }
+    std::ofstream speech;
+    if (!speechPath.empty()) {
+        speech.open(speechPath, std::ios::binary | std::ios::trunc);
+        hu.setSpeechSink([&](const uint8_t *d, size_t n) { speech.write(reinterpret_cast<const char *>(d), long(n)); });
+    }
     hu.start();
 
     int lastFrames = 0;
@@ -307,5 +314,9 @@ int main(int argc, char **argv)
                 hu.stats().error.c_str());
     if (save.is_open())
         std::printf("video saved to %s (play it with: ffplay %s)\n", savePath.c_str(), savePath.c_str());
+    if (sound.is_open())
+        std::printf("music saved to %s (play it with: ffplay -f s16le -ar 48000 -ac 2 %s)\n", audioPath.c_str(), audioPath.c_str());
+    if (speech.is_open())
+        std::printf("speech saved to %s (play it with: ffplay -f s16le -ar 16000 -ac 1 %s)\n", speechPath.c_str(), speechPath.c_str());
     return hu.stats().error.empty() ? 0 : 1;
 }

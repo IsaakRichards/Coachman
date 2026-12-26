@@ -1,0 +1,76 @@
+name: Build voices
+
+# Processes the neural (Piper) voices and publishes them, so the app can download
+# them instead of shipping them. Run by hand (Actions -> Build voices -> Run workflow);
+# it rebuilds the "voices" release with one <lang>.onnx per voice and a voices.json
+# catalog the app reads. Add a voice by adding a line to the table below.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  voices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pip
+          pip3 install --quiet onnx iso639-lang
+
+      - name: Fetch sherpa's metadata injector
+        run: |
+          curl -fsSL --retry 6 --retry-delay 3 --retry-all-errors -o add_meta_data.py \
+            https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.8/scripts/piper/add_meta_data.py
+
+      - name: Process the voices
+        run: |
+          set -eu
+          mkdir -p out
+          base="https://huggingface.co/rhasspy/piper-voices/resolve/main"
+          # lang  locale   voice     quality  pretty name (rest of the line)
+          table="
+          cs cs_CZ kasandra medium Kasandra (čeština)
+          de de_DE thorsten medium Thorsten (Deutsch)
+          en en_US ryan medium Ryan (English)
+          pl pl_PL gosia medium Gosia (polski)
+          fr fr_FR siwis medium Siwis (français)
+          "
+          echo '{"voices":[' > out/voices.json
+          first=1
+          echo "$table" | while read -r lang locale voice quality name; do
+            [ -n "${lang:-}" ] || continue
+            stem="${locale}-${voice}-${quality}"
+            dir="${locale%_*}/${locale}/${voice}/${quality}"
+            echo "== $lang: $stem =="
+            curl -fsSL --retry 6 --retry-delay 3 --retry-all-errors -o "$stem.onnx" "$base/$dir/$stem.onnx"
+            curl -fsSL --retry 6 --retry-delay 3 --retry-all-errors -o "$stem.onnx.json" "$base/$dir/$stem.onnx.json"
+            python3 add_meta_data.py --name "$voice" --kind "$quality" --lang "$locale"
+            cp "$stem.onnx" "out/$lang.onnx"
+            size=$(stat -c%s "out/$lang.onnx")
+            url="https://github.com/${{ github.repository }}/releases/download/voices/$lang.onnx"
+            [ "$first" = 1 ] || echo ',' >> out/voices.json
+            first=0
+            printf '{"lang":"%s","name":"%s","file":"%s.onnx","url":"%s","size":%s}' \
+              "$lang" "$name" "$lang" "$url" "$size" >> out/voices.json
+          done
+          echo ']}' >> out/voices.json
+          cat out/voices.json
+          ls -l out
+
+      - name: Publish the voices release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: voices
+          name: Coachman voices
+          body: "Neural (Piper) voices Coachman downloads from inside the app. Each <lang>.onnx is a processed Piper model; voices.json is the catalog the app reads."
+          files: |
+            out/voices.json
+            out/*.onnx
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
