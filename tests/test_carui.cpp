@@ -201,10 +201,14 @@ static void testScreen(const QDir &out, const QImage &art)
         CHECK(s.page() == CarScreen::Page::Music);
     }
 
-    // portrait crop of a landscape video keeps full-frame touch coordinates intact
+    // portrait crop of a landscape video keeps both full-frame and scaled portrait touch coordinates intact
     s.setDisplay(sizes[0], QSize(400, 0), sizes[0]);
     s.setPage(CarScreen::Page::Home);
     press(s, CarScreen::NavMusic);
+    CHECK(s.page() == CarScreen::Page::Music);
+    s.setDisplay(sizes[0], QSize(400, 0), QSize(800, 960));
+    s.setPage(CarScreen::Page::Home);
+    press(s, CarScreen::NavMusic, 2.0, QPointF(200, 0));
     CHECK(s.page() == CarScreen::Page::Music);
 
     s.setNowPlaying(NowPlaying()); // nothing runs, but SimpMusic is installed
