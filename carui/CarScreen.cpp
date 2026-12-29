@@ -76,6 +76,15 @@ void CarScreen::setDisplay(const QSize &video, const QSize &margin, const QSize 
     m_area = QRectF((video.width() - shown.width()) / 2, (video.height() - shown.height()) / 2, shown.width(),
                     shown.height());
     m_touchSize = touch.isEmpty() ? video : touch;
+    // Some head units (e.g. Bosch/Nissan) advertise portrait TouchConfig
+    // dimensions for a landscape video stream while sending landscape (x, y).
+    const bool bothLandscape = m_video.width() > m_video.height() && shown.width() > shown.height();
+    const bool bothPortrait = m_video.width() < m_video.height() && shown.width() < shown.height();
+    if (!touch.isEmpty()
+        && ((bothLandscape && m_touchSize.width() < m_touchSize.height())
+            || (bothPortrait && m_touchSize.width() > m_touchSize.height()))) {
+        m_touchSize.transpose();
+    }
     // A narrow or square screen must still fit the buttons, which need 5:3.
     m_unit = qMin(m_area.height() / 480, m_area.width() / 800);
     m_pressed = None;

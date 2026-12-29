@@ -182,6 +182,35 @@ static void testScreen(const QDir &out, const QImage &art)
     press(s, CarScreen::Next, 1, QPointF(0, 50));
     CHECK(nexts == 2);
 
+    // a head unit (e.g. Bosch/Nissan) that reports swapped touch dimensions (480x800) for an 800x480 screen
+    s.setDisplay(sizes[0], QSize(0, 0), QSize(480, 800));
+    s.setPage(CarScreen::Page::Home);
+    press(s, CarScreen::NavMusic);
+    CHECK(s.page() == CarScreen::Page::Music);
+    press(s, CarScreen::Next);
+    CHECK(nexts == 3);
+    press(s, CarScreen::NavHome);
+    CHECK(s.page() == CarScreen::Page::Home);
+
+    // square touch coordinate space (e.g. 4096x4096) scales cleanly without transposing
+    s.setDisplay(sizes[0], QSize(0, 0), QSize(4096, 4096));
+    {
+        const QPointF c = s.buttonRect(CarScreen::NavMusic).center();
+        s.touch(CarScreen::Touch::Down, int(c.x() * 4096 / 800), int(c.y() * 4096 / 480));
+        s.touch(CarScreen::Touch::Up, int(c.x() * 4096 / 800), int(c.y() * 4096 / 480));
+        CHECK(s.page() == CarScreen::Page::Music);
+    }
+
+    // portrait crop of a landscape video keeps both full-frame and scaled portrait touch coordinates intact
+    s.setDisplay(sizes[0], QSize(400, 0), sizes[0]);
+    s.setPage(CarScreen::Page::Home);
+    press(s, CarScreen::NavMusic);
+    CHECK(s.page() == CarScreen::Page::Music);
+    s.setDisplay(sizes[0], QSize(400, 0), QSize(800, 960));
+    s.setPage(CarScreen::Page::Home);
+    press(s, CarScreen::NavMusic, 2.0, QPointF(200, 0));
+    CHECK(s.page() == CarScreen::Page::Music);
+
     s.setNowPlaying(NowPlaying()); // nothing runs, but SimpMusic is installed
     s.setPage(CarScreen::Page::Home);
     s.setDisplay(sizes[0], QSize(0, 0), QSize());
@@ -200,7 +229,7 @@ static void testScreen(const QDir &out, const QImage &art)
     plays = playsBefore;
     s.setNowPlaying(np);
 
-    CHECK(s.key(87, true) && s.key(87, false) && nexts == 3);
+    CHECK(s.key(87, true) && s.key(87, false) && nexts == 4);
     CHECK(s.key(126, true) && plays == 1); // PLAY while playing does nothing
     CHECK(s.key(127, true) && plays == 2); // PAUSE
     CHECK(!s.key(9999, true));
