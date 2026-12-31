@@ -26,6 +26,7 @@ public:
 
     bool registerProfile(QString *error);
     QVariantList pairedDevices() const; // [{path, name, address}]
+    QString adapterAddress() const;     // this phone's own, "AA:BB:CC:DD:EE:FF"; empty without an adapter
     void connectTo(const QString &devicePath);
     void write(const QByteArray &data);
     void close();

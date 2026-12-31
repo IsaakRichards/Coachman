@@ -115,6 +115,41 @@ bool UsbLink::joinWifi(const QString &servicePath, const QString &passphrase)
     return true;
 }
 
+void UsbLink::fixNetwork(const QString &headUnitIp)
+{
+    if (helperRunning() && !headUnitIp.isEmpty())
+        sendCommand(QStringLiteral("netfix ") + headUnitIp);
+}
+
+void UsbLink::releaseNetwork()
+{
+    if (helperRunning())
+        sendCommand(QStringLiteral("netfix-end"));
+}
+
+bool UsbLink::sendOfono(const QString &command)
+{
+    if (!helperRunning())
+        return false;
+    sendCommand(QStringLiteral("ofono ") + command);
+    return true;
+}
+
+void UsbLink::fetchContacts()
+{
+    m_contacts.clear();
+    if (helperRunning())
+        sendCommand(QStringLiteral("contacts"));
+    else
+        emit contactsLoaded(m_contacts); // no helper: an empty list, so the UI can settle
+}
+
+void UsbLink::fetchAvatar(const QString &number)
+{
+    if (!number.isEmpty() && helperRunning())
+        sendCommand(QStringLiteral("avatar ") + number);
+}
+
 void UsbLink::handleLine(const QString &line)
 {
     if (line.startsWith(QLatin1String("state "))) {
@@ -136,6 +171,39 @@ void UsbLink::handleLine(const QString &line)
         emit logLine(QStringLiteral("  ") + line.mid(6));
     } else if (line == QLatin1String("probe-end")) {
         emit logLine(QStringLiteral("USB check done (you can copy these lines from the log)"));
+    } else if (line.startsWith(QLatin1String("contact "))) {
+        // "contact <0|1 favourite> <0|1 primary> <number> <name...>"
+        const QString rest = line.mid(8);
+        const int sp1 = rest.indexOf(QLatin1Char(' '));
+        const int sp2 = sp1 < 0 ? -1 : rest.indexOf(QLatin1Char(' '), sp1 + 1);
+        const int sp3 = sp2 < 0 ? -1 : rest.indexOf(QLatin1Char(' '), sp2 + 1);
+        if (sp1 > 0 && sp2 > sp1 && sp3 > sp2) {
+            Contact c;
+            c.favorite = rest.left(sp1) == QLatin1String("1");
+            c.primary = rest.mid(sp1 + 1, sp2 - sp1 - 1) == QLatin1String("1");
+            c.number = rest.mid(sp2 + 1, sp3 - sp2 - 1);
+            c.name = rest.mid(sp3 + 1);
+            m_contacts.append(c);
+        }
+    } else if (line == QLatin1String("contacts-end")) {
+        emit contactsLoaded(m_contacts);
+    } else if (line.startsWith(QLatin1String("avatar "))) {
+        // "avatar <number> <path>"  —  path "-" means the contact has no photo
+        const QString rest = line.mid(7);
+        const int sp = rest.lastIndexOf(QLatin1Char(' '));
+        if (sp > 0) {
+            const QString number = rest.left(sp);
+            const QString path = rest.mid(sp + 1);
+            emit avatarReady(number, path == QLatin1String("-") ? QString() : path);
+        }
+    } else if (line.startsWith(QLatin1String("ofono "))) {
+        // "ofono <action> ok" | "ofono <action> error <message>"
+        const QString rest = line.mid(6);
+        const int sp = rest.indexOf(QLatin1Char(' '));
+        const QString action = sp < 0 ? rest : rest.left(sp);
+        const QString tail = sp < 0 ? QString() : rest.mid(sp + 1);
+        const bool ok = tail == QLatin1String("ok");
+        emit ofonoResult(action, ok, ok ? QString() : tail.mid(tail.indexOf(QLatin1Char(' ')) + 1));
     }
 }
 

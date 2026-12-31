@@ -8,3 +8,4 @@ RPMS/
 .sfdk/
 
 third_party/
+tools/androidapp/appstream.dex

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "CarSound.h"
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTimer>
@@ -24,17 +28,28 @@ QString prop(const pa_proplist *list, const char *key)
     return QString::fromUtf8(pa_proplist_gets(list, key));
 }
 
-// Calls and alerts stay on the phone.
+// Calls, alerts and Sailfish's own tones stay on the phone. Taking a call-state tone (cstone)
+// as a call ended was followed at once by PulseAudio going down on a Callback, so Sailfish's
+// tones and its short format probes are left where Sailfish puts them.
 bool staysOnPhone(const QString &role, const QString &group)
 {
     static const QSet<QString> roles{QStringLiteral("phone"), QStringLiteral("event"), QStringLiteral("alarm"),
-                                     QStringLiteral("ringtone")};
+                                     QStringLiteral("ringtone"), QStringLiteral("indicator-tone"),
+                                     QStringLiteral("feedback"), QStringLiteral("notification"),
+                                     QStringLiteral("format-probe")};
     static const QSet<QString> groups{
         QStringLiteral("call"),        QStringLiteral("cscall"),    QStringLiteral("ipcall"),
         QStringLiteral("ringtone"),    QStringLiteral("alarm"),     QStringLiteral("event"),
         QStringLiteral("systemsound"), QStringLiteral("inputsound"), QStringLiteral("feedback"),
-        QStringLiteral("notification"), QStringLiteral("voicemail"), QStringLiteral("nonsilent")};
+        QStringLiteral("notification"), QStringLiteral("voicemail"), QStringLiteral("nonsilent"),
+        QStringLiteral("cstone"),      QStringLiteral("probesink")};
     return roles.contains(role) || groups.contains(group);
+}
+
+bool isCall(const QString &role, const QString &group)
+{
+    return role == QLatin1String("phone") || group == QLatin1String("call") || group == QLatin1String("cscall")
+           || group == QLatin1String("ipcall");
 }
 } // namespace
 
@@ -100,6 +115,7 @@ void CarSound::open()
                      + QString::fromUtf8(pa_strerror(pa_context_errno(m_context))));
         close();
         m_again->start();
+        noteDown();
     }
 }
 
@@ -165,6 +181,7 @@ void CarSound::onPipe(int generation, const QString &path)
     }
     m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
     connect(m_notifier, &QSocketNotifier::activated, this, [this] { readPipe(); });
+    m_downCount = 0;
 }
 
 void CarSound::readPipe()
@@ -182,8 +199,41 @@ void CarSound::onLost(int generation)
     if (generation != m_generation || !m_loop)
         return;
     close();
-    if (m_wanted)
+    if (m_wanted) {
         m_again->start();
+        noteDown();
+    }
+}
+
+// PulseAudio went away. Sailfish starts it again by itself, but after a few quick failures in
+// a row systemd stops trying, and then every app stays silent until the phone restarts. So
+// after three failed tries in a row Coachman asks systemd (the user's own, no root needed) to
+// clear that and start it, at most once a minute and three times per session.
+void CarSound::noteDown()
+{
+    if (++m_downCount < 3 || m_restarts >= 3 || (m_lastRestart.isValid() && m_lastRestart.elapsed() < 60000))
+        return;
+    ++m_restarts;
+    m_lastRestart.start();
+    m_downCount = 0;
+    emit logLine(QStringLiteral("Sound: PulseAudio stays down; asking Sailfish to start it again"));
+    const QString unit = QStringLiteral("pulseaudio.service");
+    auto call = [](const char *method) {
+        return QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.systemd1"),
+                                              QStringLiteral("/org/freedesktop/systemd1"),
+                                              QStringLiteral("org.freedesktop.systemd1.Manager"), QLatin1String(method));
+    };
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    bus.call(call("ResetFailedUnit") << unit, QDBus::NoBlock); // delivered before the start below
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call("StartUnit") << unit << QStringLiteral("replace"), 10000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        QDBusPendingReply<> reply = *w;
+        if (reply.isError())
+            emit logLine(QStringLiteral("Sound: could not start PulseAudio again: ") + reply.error().message());
+        else
+            emit logLine(QStringLiteral("Sound: Sailfish started PulseAudio again"));
+        w->deleteLater();
+    });
 }
 
 // ---- on PulseAudio's thread ----
@@ -267,9 +317,12 @@ void CarSound::follow()
                 else if (how == PA_SUBSCRIPTION_EVENT_NEW)
                     self->list();
             } else if (what == PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
-                if (how == PA_SUBSCRIPTION_EVENT_REMOVE)
+                if (how == PA_SUBSCRIPTION_EVENT_REMOVE) {
+                    const bool wasCall = self->m_streams.value(index).call;
                     self->m_streams.remove(index);
-                else
+                    if (wasCall && !self->callActive())
+                        self->list(); // the music Sailfish held back during the call comes to the car
+                } else
                     self->done(pa_context_get_sink_input_info(
                         self->m_context, index,
                         [](pa_context *, const pa_sink_input_info *info, int eol, void *p) {
@@ -325,6 +378,7 @@ void CarSound::consider(const pa_sink_input_info &info)
         if (s.name.isEmpty())
             s.name = QString::fromUtf8(info.name);
         s.leave = staysOnPhone(role, group);
+        s.call = isCall(role, group);
         const int volume = info.has_volume ? qRound(pa_cvolume_avg(&info.volume) * 100.0 / PA_VOLUME_NORM) : 100;
         say(QStringLiteral("Sound: the phone plays \"%1\" (%2) on %3; role %4, group %5, volume %6%%7%8")
                 .arg(s.name, prop(info.proplist, PA_PROP_APPLICATION_PROCESS_BINARY), where, role, group)
@@ -336,8 +390,17 @@ void CarSound::consider(const pa_sink_input_info &info)
         s.moves = qMax(1, s.moves); // so that it goes home in the end, if an earlier run brought it here
     if (s.leave || info.sink == m_sink)
         return;
-    if (where == kNullSink)
-        return; // muted by Sailfish's policy, during a call, say; we hear when that ends
+    if (where == kNullSink) {
+        if (callActive())
+            return; // Sailfish mutes the music during a call; we hear when it ends
+        // Not a call: once the car's hands-free link is up, Sailfish counts the car as the
+        // output and sends music nowhere, as hands-free cannot carry it. The car hears it here.
+        if (!s.fromNull) {
+            s.fromNull = true;
+            say(QStringLiteral("Sound: Sailfish sent \"%1\" to its silent output and no call is on; taking it to the car")
+                    .arg(s.name));
+        }
+    }
     s.home = where;
     if (!s.since.isValid() || s.since.elapsed() > kMovesMs) {
         s.since.start();
@@ -366,6 +429,14 @@ void CarSound::consider(const pa_sink_input_info &info)
             delete move;
         },
         new Move{this, s.name, isNew}));
+}
+
+bool CarSound::callActive() const
+{
+    for (const Stream &s : m_streams)
+        if (s.call)
+            return true;
+    return false;
 }
 
 QString CarSound::homeFor(const QString &wanted) const

@@ -12,8 +12,9 @@ namespace {
 constexpr int64_t kAnswerUs = 700000;   // longer than this, a turn is missed
 constexpr int64_t kStaleUs = 6000000;
 constexpr int64_t kLeadUs = 300000;     // sent ahead of time
-constexpr int64_t kTailUs = 250000;     // for the car to play the last of it
-constexpr int kQuietMs = 150;           // before the first word, while other sound fades
+constexpr int64_t kTailUs = 450000;     // wait for the car to play ALL we sent (> kLeadUs)
+                                        // before stopping, so no leftover replays on the next prompt
+constexpr int kQuietMs = 500;           // before the first word, while the car opens the channel and other sound ducks
 } // namespace
 
 SpeechPlayer::SpeechPlayer(const AudioConfig &config, Callbacks callbacks)
@@ -49,19 +50,23 @@ void SpeechPlayer::say(const Bytes &mono, uint32_t rate, int64_t nowUs)
     item.pcm.resize((item.pcm.size() + m_chunk - 1) / m_chunk * m_chunk, 0);
     m_queue.push_back(std::move(item));
 
-    if (m_state != State::Idle)
+    if (m_state != State::Idle) {
+        m_cb.log("speech: queued while busy (" + std::to_string(m_queue.size()) + " waiting)");
         return;
+    }
     m_state = State::Asking;
     m_sinceUs = nowUs;
-    m_asked = !m_cb.musicPlays();
-    if (m_asked)
-        m_cb.requestFocus(AudioFocus::GainMayDuck);
-    else
-        begin(nowUs);
+    // Always ask the car for focus, even while our own music plays: without it the car
+    // does not play the speech channel (the directions pile up and only come out once the
+    // music stops). GainMayDuck lets the music keep going, quieter.
+    m_asked = true;
+    m_cb.log(std::string("speech: asking focus (GainMayDuck), music ") + (m_cb.musicPlays() ? "on" : "off"));
+    m_cb.requestFocus(AudioFocus::GainMayDuck);
 }
 
 void SpeechPlayer::begin(int64_t nowUs)
 {
+    m_cb.log("speech: begin — ducking music, starting the speech channel");
     m_cb.duckMusic(true);
     m_cb.start();
     m_state = State::Speaking;
@@ -104,9 +109,13 @@ void SpeechPlayer::tick(int64_t nowUs)
 
 void SpeechPlayer::finish(int64_t)
 {
+    m_cb.log("speech: done");
     m_cb.stop();
     m_cb.duckMusic(false);
     m_state = State::Idle;
+    // Release the focus only when our own music is not playing. While it is, we never
+    // took full focus — we only asked the car to duck it for a moment — so releasing
+    // would tell the car we are done with all audio and it would pause the music.
     if (m_asked && !m_cb.musicPlays())
         m_cb.requestFocus(AudioFocus::Release);
     m_asked = false;
@@ -116,6 +125,7 @@ bool SpeechPlayer::onFocus(int state, bool unsolicited, int64_t nowUs)
 {
     if (m_state != State::Asking || unsolicited)
         return false;
+    m_cb.log("speech: car answered focus " + std::to_string(state));
     if (state == AudioFocus::StateLossTransient) { // a call
         m_cb.log("speech: not now, says the car");
         m_queue.clear();

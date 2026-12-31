@@ -79,6 +79,26 @@ constexpr uint16_t BindingRequest = 0x8002;
 constexpr uint16_t BindingResponse = 0x8003;
 } // namespace InputMsg
 
+// The car's sensors (driving status, night mode, ...).
+namespace SensorMsg {
+constexpr uint16_t Request = 0x8001;  // {1: type, 2: min update period}
+constexpr uint16_t Response = 0x8002; // {1: status}
+constexpr uint16_t Batch = 0x8003;
+constexpr uint16_t Error = 0x8004;
+constexpr int kDrivingStatus = 13;
+constexpr int kNightMode = 10;
+} // namespace SensorMsg
+
+// The car's Bluetooth service: the phone says which phone it is, so the car can pair or
+// connect hands-free. Some cars show the phone only once they know which one it is.
+namespace BluetoothMsg {
+constexpr uint16_t PairingRequest = 0x8001;  // {1: phone address, 2: pairing method}
+constexpr uint16_t PairingResponse = 0x8002; // {1: status, 2: already paired}
+constexpr uint16_t AuthData = 0x8003;        // {1: passkey or PIN the car shows}
+constexpr int kNumericComparison = 2;
+constexpr int kPin = 4;
+} // namespace BluetoothMsg
+
 // Wireless bootstrap over Bluetooth RFCOMM (before the TCP session starts).
 namespace WifiMsg {
 constexpr uint16_t StartRequest = 1;   // HU -> phone: ip_address, port

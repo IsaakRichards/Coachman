@@ -5,24 +5,26 @@ Dialog {
     id: dialog
     canAccept: host.text.length > 0 && parseInt(port.text) > 0
 
-    onAccepted: coachman.connectDirect(host.text, parseInt(port.text))
+    // Number keypads may offer no period: a space, comma or star does as well.
+    onAccepted: coachman.connectDirect(host.text.trim().replace(/[\s,*]+/g, "."), parseInt(port.text))
 
     Column {
         width: parent.width
-        DialogHeader { acceptText: "Connect" }
+        DialogHeader { acceptText: qsTr("Connect") }
         Label {
             x: Theme.horizontalPageMargin
             width: parent.width - 2 * Theme.horizontalPageMargin
             wrapMode: Text.Wrap
             color: Theme.secondaryHighlightColor
             font.pixelSize: Theme.fontSizeSmall
-            text: "Run coachman-fakehu on a computer on the same Wi-Fi, then enter its address. Skips Bluetooth and the car."
+            text: qsTr("Run coachman-fakehu on a computer on the same Wi-Fi, then enter its address. Skips Bluetooth and the car.")
         }
         TextField {
             id: host
             width: parent.width
-            label: "Computer's IP address"
+            label: qsTr("Computer's IP address")
             placeholderText: "192.168.1.20"
+            Component.onCompleted: text = coachman.testHost // the last one; typing stays free
             inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
             EnterKey.iconSource: "image://theme/icon-m-enter-next"
             EnterKey.onClicked: port.focus = true
@@ -30,8 +32,8 @@ Dialog {
         TextField {
             id: port
             width: parent.width
-            label: "Port"
-            text: "5288"
+            label: qsTr("Port")
+            Component.onCompleted: text = coachman.testPort
             inputMethodHints: Qt.ImhDigitsOnly
         }
     }

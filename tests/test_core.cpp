@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Host-side tests for the protocol core. Run: ctest, or ./coachman-tests
+#include "AppRunner.h"
+#include "MobileNet.h"
 #include "FakeHeadUnit.h"
 #include "Gadget.h"
 #include "LinkWatch.h"
@@ -29,6 +31,7 @@
 #include <cctype>
 #include <fstream>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -155,9 +158,9 @@ struct Rig
     FakeHeadUnit hu;
 
     explicit Rig(size_t chunk = 1 << 20, bool reject = false, bool wait = false,
-                 const std::function<void(FakeHeadUnit::Options &)> &change = {})
+                 const std::function<void(FakeHeadUnit::Options &)> &change = {}, const std::string &bluetooth = "")
         : link(chunk),
-          phone(PhoneSession::Config{certs().phoneCert, certs().phoneKey, "Test Callback", "Sailfish OS", "test-id"},
+          phone(PhoneSession::Config{certs().phoneCert, certs().phoneKey, "Test Callback", "Sailfish OS", "test-id", bluetooth},
                 PhoneSession::Callbacks{
                     [this](const Bytes &b) { link.toHu.insert(link.toHu.end(), b.begin(), b.end()); },
                     [this](const std::string &s) { phoneLog.push_back(s); },
@@ -680,7 +683,7 @@ static void runFullSession(size_t chunk)
     CHECK(rig.hu.stats().versionAgreed);
     CHECK(rig.hu.stats().tlsEstablished);
     CHECK(rig.hu.stats().phoneName == "Test Callback");
-    CHECK(rig.hu.stats().channelsOpened == 4); // video, input, music and speech
+    CHECK(rig.hu.stats().channelsOpened == 5); // video, input, sensors (as the official phone), music and speech
     CHECK(rig.hu.stats().bindingRequested);
     CHECK(rig.hu.stats().videoStarted);
     CHECK(rig.phone.state() == PhoneSession::State::Streaming);
@@ -822,9 +825,10 @@ TEST(directions_are_spoken)
     rig.play(1000);
     CHECK(hu.focusRequests == std::vector<int>{AudioFocus::GainMayDuck});
     CHECK(hu.speechStarted && rig.speech->busy());
-    rig.play(2000);
+    rig.play(2500);
     CHECK(!hu.speechStarted && !rig.speech->busy() && hu.audioStarts == 0);
-    CHECK(hu.speechBytes >= words.size() && hu.speechBytes < words.size() + 8192);
+    // speechBytes = the words plus the ~0.5 s of lead-in silence (16 kHz mono).
+    CHECK(hu.speechBytes >= words.size() && hu.speechBytes < words.size() + 24000);
     CHECK(hu.focusRequests == (std::vector<int>{AudioFocus::GainMayDuck, AudioFocus::Release}));
 
     // over our own music, which goes on, quieter
@@ -842,9 +846,11 @@ TEST(directions_are_spoken)
     rig.speech->say(words, 16000, rig.now); // one after the other
     rig.play(1500);
     CHECK(hu.speechStarted && hu.audioStarted && loudest > 0x300 && loudest < 0x500);
-    rig.play(3500);
+    rig.play(5500);
     CHECK(!hu.speechStarted && hu.audioStarted && loudest == 0x1111);
-    CHECK(hu.focusRequests.size() == asked && hu.speechStarts == 2 && rig.pauses == 0);
+    // We now always ask the car for focus before speaking, even over our own music
+    // (GainMayDuck, then Release), so the car actually plays the speech channel.
+    CHECK(hu.focusRequests.size() >= asked + 1 && hu.speechStarts >= 1 && rig.pauses == 0);
     CHECK(hu.error.empty());
 
     // a car that does not answer still gets the words
@@ -892,7 +898,7 @@ TEST(sound_with_awkward_cars)
         none.connect();
         CHECK(none.audio.empty() && none.failure.empty());
         CHECK(none.phone.state() == PhoneSession::State::Streaming && none.phone.canSendVideo());
-        CHECK(none.hu.stats().channelsOpened == 2);
+        CHECK(none.hu.stats().channelsOpened == 3); // video, input and sensors
     }
 }
 
@@ -1007,7 +1013,7 @@ TEST(car_microphone)
         Rig rig;
         stream(rig);
         CHECK(rig.phone.hasMicrophone());
-        CHECK(rig.hu.stats().channelsOpened == 4); // not before it is wanted
+        CHECK(rig.hu.stats().channelsOpened == 5); // not before it is wanted (video, input, sensors, sound x2)
         for (int i = 1; i <= 2; ++i) {
             rig.phone.openMicrophone();
             rig.phone.openMicrophone();
@@ -1025,7 +1031,7 @@ TEST(car_microphone)
             CHECK(!rig.hu.stats().microphoneOpen && rig.heard == size_t(i) * 1280);
         }
         CHECK((rig.hu.stats().voiceSessions == std::vector<int>{1, 2, 1, 2}));
-        CHECK(rig.hu.stats().channelsOpened == 5 && rig.hu.stats().error.empty() && rig.failure.empty());
+        CHECK(rig.hu.stats().channelsOpened == 6 && rig.hu.stats().error.empty() && rig.failure.empty());
         CHECK(rig.phone.canSendVideo());
     }
     {
@@ -1094,6 +1100,165 @@ TEST(car_that_says_wait_and_unexpected_message)
     rig.hu.sendControlNotice(ControlMsg::FramingError);
     rig.link.pump(rig.phone, rig.hu);
     CHECK(rig.failure.find("framing") != std::string::npos);
+}
+
+static bool logHas(const std::vector<std::string> &log, const std::string &text)
+{
+    return std::any_of(log.begin(), log.end(), [&](const std::string &l) { return l.find(text) != std::string::npos; });
+}
+
+// A car that never says to show the phone gets no picture before it does: a 2016 Honda
+// Accord answered a picture sent early with "could not connect to smartphone".
+TEST(car_that_never_answers_gets_no_picture_early)
+{
+    Rig rig(1 << 20, false, false, [](FakeHeadUnit::Options &o) { o.grantsVideoFocus = false; });
+    rig.connect();
+    CHECK(rig.failure.empty());
+    CHECK(rig.phone.state() == PhoneSession::State::WaitingForFocus);
+    for (int s = 1; s <= 10; ++s)
+        rig.phone.tick(int64_t(s) * 1000000);
+    rig.link.pump(rig.phone, rig.hu);
+    CHECK(!rig.focused);
+    CHECK(!rig.phone.canSendVideo());
+    CHECK(rig.phone.state() == PhoneSession::State::WaitingForFocus);
+    CHECK(rig.hu.stats().frames == 0 && rig.hu.stats().codecConfigs == 0);
+    CHECK(logHas(rig.phoneLog, "(first time)"));
+    if (g_failures)
+        rig.dumpLogs();
+}
+
+// A car that shows the phone only once it knows which phone it is, as the 2016 Honda Accord
+// seems to: the phone says so over the car's Bluetooth service, as the official phone does.
+TEST(car_that_waits_to_know_which_phone_it_is)
+{
+    Rig rig(1 << 20, false, false, [](FakeHeadUnit::Options &o) { o.waitsForPhoneBluetooth = true; },
+            "aa:bb:cc:dd:ee:ff");
+    rig.connect();
+    CHECK(rig.failure.empty());
+    CHECK(rig.hu.stats().error.empty());
+    CHECK(rig.hu.stats().phoneBluetooth == "AA:BB:CC:DD:EE:FF");
+    CHECK(rig.hu.stats().pairingMethod == 2); // numeric comparison, which the car offers
+    CHECK(rig.focused);
+    CHECK(rig.phone.state() == PhoneSession::State::Streaming);
+    CHECK(logHas(rig.phoneLog, "car screen shows Coachman"));
+    // Every sensor the car offers, driving status and night mode first, one at a time.
+    CHECK((rig.hu.stats().sensorRequests == std::vector<int>{13, 10, 1, 8, 7}));
+    // video, input, sensors, Bluetooth, phone status, music and speech
+    CHECK(rig.hu.stats().channelsOpened == 7);
+    CHECK(logHas(rig.phoneLog, "car offers channel 7: bluetooth 00:11:22:33:44:55 (pairing -1 2)"));
+    CHECK(logHas(rig.phoneLog, "car offers channel 8: phone status"));
+    CHECK(logHas(rig.phoneLog, "leaving channel 9 (media browser) closed"));
+    CHECK(logHas(rig.phoneLog, "leaving channel 10 (vendor extension) closed"));
+    CHECK(logHas(rig.phoneLog, "car offers channel 2: sensors (1 7 8 10 13)"));
+    CHECK(logHas(rig.phoneLog, "already paired with this phone"));
+    CHECK(!logHas(rig.phoneLog, "ignored")); // nothing the car sent went unanswered or unread
+
+    CHECK(rig.phone.sendCodecConfig({0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3}));
+    CHECK(rig.phone.sendVideoFrame(1000, Bytes(100, 0x11)));
+    rig.link.pump(rig.phone, rig.hu);
+    CHECK(rig.hu.stats().frames == 1);
+    CHECK(logHas(rig.phoneLog, "the car acknowledged its first frame"));
+    // What was said last, for when a car drops the link.
+    rig.phone.tick(5000000);
+    const std::string traffic = rig.phone.recentTraffic();
+    CHECK(traffic.find("last video ack 5 s before") != std::string::npos);
+    CHECK(traffic.find("last ping answer never") != std::string::npos); // no ping was due yet
+    CHECK(traffic.find("car 0x8008 ch3") != std::string::npos);  // the car said to show the phone
+    CHECK(traffic.find("car 0x8003 ch2") == std::string::npos);  // sensor reports stay out of it
+    if (g_failures)
+        rig.dumpLogs();
+}
+
+// The same car with a phone whose Bluetooth address is unknown: it never shows the phone,
+// and the log says why.
+TEST(car_that_waits_to_know_which_phone_it_is_without_an_address)
+{
+    Rig rig(1 << 20, false, false, [](FakeHeadUnit::Options &o) { o.waitsForPhoneBluetooth = true; });
+    rig.connect();
+    for (int s = 1; s <= 4; ++s)
+        rig.phone.tick(int64_t(s) * 1000000);
+    rig.link.pump(rig.phone, rig.hu);
+    CHECK(rig.failure.empty());
+    CHECK(rig.hu.stats().phoneBluetooth.empty());
+    CHECK(!rig.focused);
+    CHECK(logHas(rig.phoneLog, "own address is unknown"));
+    CHECK(rig.hu.stats().frames == 0);
+}
+
+// A car that does not answer one sensor request does not hold back the others.
+TEST(silent_sensor_request_does_not_hold_back_the_rest)
+{
+    Rig rig(1 << 20, false, false,
+            [](FakeHeadUnit::Options &o) {
+                o.waitsForPhoneBluetooth = true;
+                o.answersSensors = false;
+            },
+            "aa:bb:cc:dd:ee:ff");
+    rig.connect();
+    CHECK(rig.hu.stats().sensorRequests.size() == 1); // one at a time
+    CHECK(rig.focused); // the sensors don't hold back the picture
+    for (int s = 1; s <= 10; ++s) {
+        rig.phone.tick(int64_t(s) * 1000000);
+        rig.link.pump(rig.phone, rig.hu);
+    }
+    CHECK((rig.hu.stats().sensorRequests == std::vector<int>{13, 10, 1, 8, 7}));
+    CHECK(logHas(rig.phoneLog, "no answer about sensor 13"));
+}
+
+// A car that never answers opening one of the extra services still gets the phone.
+TEST(car_that_ignores_opening_an_extra_service)
+{
+    Rig rig(1 << 20, false, false,
+            [](FakeHeadUnit::Options &o) {
+                o.waitsForPhoneBluetooth = true;
+                o.answersPhoneStatusOpen = false;
+            },
+            "aa:bb:cc:dd:ee:ff");
+    rig.connect();
+    CHECK(rig.phone.state() == PhoneSession::State::OpeningChannels); // stuck on phone status
+    for (int s = 1; s <= 3; ++s) {
+        rig.phone.tick(int64_t(s) * 1000000);
+        rig.link.pump(rig.phone, rig.hu);
+    }
+    CHECK(logHas(rig.phoneLog, "did not answer opening channel 8"));
+    CHECK(rig.focused);
+    CHECK(rig.phone.state() == PhoneSession::State::Streaming);
+    CHECK(rig.failure.empty());
+    if (g_failures)
+        rig.dumpLogs();
+}
+
+// A car that says "not now" (its own screen) is not overruled.
+TEST(car_that_keeps_its_own_screen_is_not_overruled)
+{
+    Rig rig(1 << 20, false, false, [](FakeHeadUnit::Options &o) { o.grantsVideoFocus = false; });
+    rig.connect();
+    rig.hu.setFocus(false);
+    rig.link.pump(rig.phone, rig.hu);
+    for (int s = 1; s <= 4; ++s)
+        rig.phone.tick(int64_t(s) * 1000000);
+    rig.link.pump(rig.phone, rig.hu);
+    CHECK(!rig.focused);
+    CHECK(rig.phone.state() == PhoneSession::State::WaitingForFocus);
+    CHECK(!logHas(rig.phoneLog, "sending the picture anyway"));
+    rig.hu.setFocus(true); // the driver taps Android Auto
+    rig.link.pump(rig.phone, rig.hu);
+    CHECK(rig.focused);
+    CHECK(rig.phone.state() == PhoneSession::State::Streaming);
+    if (g_failures)
+        rig.dumpLogs();
+}
+
+// A car that answers at once is never second-guessed.
+TEST(car_that_answers_at_once_is_left_alone)
+{
+    Rig rig;
+    rig.connect();
+    CHECK(rig.focused);
+    for (int s = 1; s <= 3; ++s)
+        rig.phone.tick(int64_t(s) * 1000000);
+    CHECK(!logHas(rig.phoneLog, "sending the picture anyway"));
+    CHECK(logHas(rig.phoneLog, "car screen shows Coachman"));
 }
 
 TEST(head_unit_rejects_certificate)
@@ -1432,6 +1597,220 @@ TEST(link_watch_leaves_a_talking_car_alone)
     CHECK(w.poll(0, true, true, 0) == A::None);
     CHECK(w.poll(12000, true, true, 0) == A::Retry);
     CHECK(w.accessoryIds());
+}
+
+TEST(app_runner_accepts_only_plain_requests)
+{
+    using apprunner::checkedArguments;
+    CHECK(checkedArguments("start 800 480 104 0 696 480 160 25 com.waze/.FreeMapAppActivity")
+          == "800 480 104 0 696 480 160 25 com.waze/.FreeMapAppActivity");
+    for (const char *bad : {"", "start", "stop 800 480 104 0 696 480 160 25 a/b", "start 800 480 104 0 696 480 160 a/b",
+                            "start 800 480 104 0 696 480 160 25 a", "start 800 480 104 0 696 480 160 25 /b",
+                            "start 800 480 104 0 696 480 160 25 a/b;id", "start 800 480 104 0 696 480 160 25 a/$(id)",
+                            "start 800 480 -1 0 696 480 160 25 a/b", "start 80000 480 104 0 696 480 160 25 a/b",
+                            "start 800 480 104 0 696 480 160 25 a/b c", "start 800 480 104 0 696 480 160 25 a/b/c"})
+        CHECK(checkedArguments(bad).empty());
+}
+
+// With a script in place of the way into Android: it takes the program, then talks to the client.
+TEST(app_runner_serves_a_client)
+{
+    char dir[] = "/tmp/coachman-app-XXXXXX";
+    CHECK(::mkdtemp(dir) != nullptr);
+    const std::string d = dir, dex = d + "/appstream.dex", attach = d + "/attach";
+    std::ofstream(dex) << "PROGRAM";
+    std::ofstream(attach) << "#!/bin/sh\ncase \"$3\" in\n*'cat >'*) cat > " << d << "/copied;;\n"
+                          << "*force-stop*) echo \"$3\" > " << d << "/closed;;\n"
+                          << "*) echo \"$3\" > " << d << "/ran; read -r l; echo \"got $l\";;\nesac\n";
+    ::chmod(attach.c_str(), 0755);
+    const auto serve = [&](const std::string &say, const std::string &program) {
+        int fds[2];
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);
+        const pid_t pid = apprunner::serve(fds[1], program, attach, 0);
+        ::close(fds[1]);
+        CHECK(::write(fds[0], say.data(), say.size()) == ssize_t(say.size()));
+        std::string got;
+        char buf[256];
+        for (ssize_t n; (n = ::read(fds[0], buf, sizeof buf)) > 0;)
+            got.append(buf, size_t(n));
+        ::close(fds[0]);
+        int status = -1;
+        CHECK(::waitpid(pid, &status, 0) == pid && status == 0);
+        return got;
+    };
+    const auto text = [](const std::string &path) {
+        std::ifstream f(path);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    CHECK(serve("start 800 480 104 0 696 480 160 25 com.waze/.A\nback\n", dex) == "got back\n");
+    CHECK(text(d + "/copied") == "PROGRAM");
+    CHECK(text(d + "/ran").find("AppStream 800 480 104 0 696 480 160 25 com.waze/.A;") != std::string::npos);
+    CHECK(text(d + "/closed").find("|| am force-stop com.waze\n") != std::string::npos); // the car did not come back
+    ::unlink((d + "/closed").c_str());
+    int again[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, again) == 0);
+    const pid_t waiting = apprunner::serve(again[1], dex, attach, 30);
+    ::close(again[1]);
+    const std::string start = "start 800 480 104 0 696 480 160 25 com.waze/.A\nx\n";
+    CHECK(::write(again[0], start.data(), start.size()) == ssize_t(start.size()));
+    char rest[256];
+    while (::read(again[0], rest, sizeof rest) > 0) {
+    }
+    ::close(again[0]);
+    apprunner::supersede(waiting); // it did: the app stays open, and the wait ends at once
+    const time_t since = ::time(nullptr);
+    int ended = -1;
+    CHECK(::waitpid(waiting, &ended, 0) == waiting && ended == 0 && ::time(nullptr) - since < 5);
+    CHECK(::access((d + "/closed").c_str(), F_OK) != 0);
+    CHECK(serve("start 800; reboot\n", dex).find("bad request") == 5);
+    CHECK(serve("start 800 480 104 0 696 480 160 25 com.waze/.A\n", d + "/none").find("missing") != std::string::npos);
+    for (const char *f : {"/appstream.dex", "/attach", "/copied", "/ran"})
+        ::unlink((d + f).c_str());
+    ::rmdir(dir);
+}
+
+// A ConnMan and a routing table to try MobileNet on.
+struct FakeNetwork {
+    std::string wifiState = "ready", wifiMethod = "dhcp", mobileState = "idle", route = "default via 10.0.0.1 dev wlan0 ";
+    bool autoConnect = true, roaming = false, refuse = false;
+    int connects = 0, left = 0;
+    std::vector<std::string> log;
+    const std::string wifi = "/net/connman/service/wifi_a_managed_psk", mobile = "/net/connman/service/cellular_1_context1";
+
+    std::string services() const
+    {
+        const std::string gateway = wifiMethod == "dhcp" ? ", 'Gateway': <'10.0.0.1'>" : "";
+        return "([(objectpath '" + wifi + "', {'Type': <'wifi'>, 'State': <'" + wifiState
+            + "'>, 'AutoConnect': <true>, 'Name': <\"Bob's car\">, 'Ethernet': <{'Method': <'auto'>, 'Interface': <'wlan0'>, "
+              "'Address': <'AA:BB:CC:DD:EE:FF'>}>, 'IPv4': <{'Method': <'dhcp'>, 'Address': <'10.0.0.7'>, "
+              "'Netmask': <'255.255.255.0'>" + gateway + "}>, 'IPv4.Configuration': <{'Method': <'" + wifiMethod
+            + "'>}>}), ('" + mobile + "', {'Type': <'cellular'>, 'State': <'" + mobileState + "'>, 'AutoConnect': <"
+            + (autoConnect ? "true" : "false") + ">, 'Roaming': <" + (roaming ? "true" : "false")
+            + ">, 'Ethernet': <{'Interface': <'ccmni0'>}>, 'IPv4': <"
+            + (mobileState == "ready" ? "{'Method': <'fixed'>, 'Address': <'25.1.2.3'>, 'Netmask': <'255.255.255.255'>}" : "@a{sv} {}")
+            + ">, 'IPv4.Configuration': <{'Method': <'fixed'>}>})],)";
+    }
+    MobileNet::System system()
+    {
+        MobileNet::System s;
+        s.log = [this](const std::string &t) { log.push_back(t); };
+        s.connect = [this](const std::string &path) { connects += path == mobile; };
+        s.run = [this](const std::vector<std::string> &a, std::string *out) {
+            std::string all;
+            for (const auto &x : a)
+                all += x + " ";
+            out->clear();
+            const auto has = [&](const char *t) { return all.find(t) != std::string::npos; };
+            if (has("GetServices"))
+                *out = services();
+            else if (has("SetProperty") && refuse)
+                return false;
+            else if (has("<{'Method': <'dhcp'>}>") && has(wifi.c_str()))
+                wifiMethod = "dhcp";
+            else if (has("'manual'")) {
+                CHECK(has(wifi.c_str()) && has("'Address': <'10.0.0.7'>, 'Netmask': <'255.255.255.0'>") && !has("Gateway"));
+                wifiMethod = "manual";
+                route = "default dev wlan0 scope link ";
+            } else if (has("Service.Disconnect")) {
+                ++left;
+                wifiState = "idle";
+            } else if (has("route show default"))
+                *out = route;
+            else if (has("route replace default dev ccmni0"))
+                route = "default dev ccmni0 scope link ";
+            else if (has("route del default dev wlan0"))
+                return false; // replaced already
+            else
+                CHECK(false);
+            return true;
+        };
+        return s;
+    }
+};
+
+TEST(mobile_net)
+{
+    const std::string note = "mobile-net-note";
+    const auto noted = [&] { return ::access(note.c_str(), F_OK) == 0; };
+    ::unlink(note.c_str());
+    CHECK(MobileNet::sameNetwork("10.0.0.7", "10.0.0.1", "255.255.255.0"));
+    CHECK(!MobileNet::sameNetwork("10.0.0.7", "10.0.1.1", "255.255.255.0") && !MobileNet::sameNetwork("10.0.0.7", "x", "255.0.0.0"));
+
+    { // the usual drive
+        FakeNetwork f;
+        const auto list = MobileNet::parse(f.services());
+        CHECK(list.size() == 2 && list[0].path == f.wifi && list[0].address == "10.0.0.7" && list[0].gateway == "10.0.0.1");
+        CHECK(list[0].interface == "wlan0" && list[0].method == "dhcp" && list[1].type == "cellular" && list[1].autoConnect);
+        MobileNet n(f.system(), note);
+        n.start("10.0.0.1");
+        CHECK(f.wifiMethod == "manual" && noted() && f.connects == 1);
+        for (int t = 0; t <= 9000; t += 500)
+            n.tick(t);
+        CHECK(f.connects == 1); // it takes a while; not asked again yet
+        f.mobileState = "ready";
+        n.tick(12000);
+        CHECK(f.route == "default dev ccmni0 scope link ");
+        f.route = "default dev wlan0 scope link "; // ConnMan had another go
+        n.tick(16000);
+        CHECK(f.route == "default dev ccmni0 scope link ");
+        f.wifiState = "configuration"; // a blink
+        n.tick(20000);
+        f.wifiState = "ready";
+        n.tick(24000);
+        CHECK(n.active() && f.left == 0);
+        n.stop();
+        CHECK(!n.active() && f.left == 1 && f.wifiMethod == "dhcp" && !noted());
+    }
+    { // out of the car's reach
+        FakeNetwork f;
+        MobileNet n(f.system(), note);
+        n.start("10.0.0.1");
+        f.wifiState = "idle";
+        for (int t = 4000; t <= 40000; t += 4000)
+            n.tick(t);
+        CHECK(!n.active() && f.wifiMethod == "dhcp" && !noted());
+    }
+    for (int why = 0; why < 4; ++why) { // hands off
+        FakeNetwork f;
+        f.autoConnect = why != 0; // mobile data is switched off
+        f.roaming = why == 1;
+        if (why == 2)
+            f.wifiMethod = "fixed"; // set by hand
+        MobileNet n(f.system(), note);
+        n.start(why == 3 ? "10.9.0.1" : "10.0.0.1"); // the car is elsewhere
+        for (int t = 0; t <= 60000; t += 500)
+            n.tick(t);
+        n.stop();
+        CHECK(!n.active() && !noted() && f.connects == 0 && f.left == 0 && f.route == "default via 10.0.0.1 dev wlan0 ");
+        CHECK(f.log.size() == 1);
+    }
+    { // the helper died in the car; ConnMan is not up at first
+        FakeNetwork f;
+        { MobileNet n(f.system(), note); n.start("10.0.0.1"); }
+        CHECK(f.wifiMethod == "manual" && noted());
+        MobileNet n(f.system(), note);
+        f.refuse = true;
+        n.tick(1000);
+        CHECK(noted());
+        f.refuse = false;
+        n.tick(62000);
+        CHECK(f.wifiMethod == "dhcp" && !noted());
+    }
+    { // the settings are still changed, without a note: left by an older version
+        FakeNetwork f;
+        f.wifiMethod = "manual";
+        f.route = "default dev wlan0 scope link ";
+        f.mobileState = "ready";
+        MobileNet n(f.system(), note);
+        n.start("10.0.0.1");
+        CHECK(n.active() && noted() && f.route == "default dev ccmni0 scope link ");
+        n.stop();
+        CHECK(f.wifiMethod == "dhcp" && f.left == 1 && !noted());
+    }
+    FakeNetwork f; // nonsense from the socket
+    MobileNet n(f.system(), note);
+    n.start("10.0.0.1; reboot");
+    CHECK(!n.active());
 }
 
 int main()

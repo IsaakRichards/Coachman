@@ -20,6 +20,7 @@
 #include <QVariantMap>
 
 class QNetworkAccessManager;
+class QTimer;
 
 class MediaPlayer : public QObject, protected QDBusContext
 {
@@ -37,6 +38,7 @@ public slots:
     void play();
     void next();
     void previous();
+    void seek(qint64 ms); // jump to an absolute position in the current track
     void refreshPosition(); // MPRIS does not announce it
     void findPreferred();   // it may have been installed since
 
@@ -87,4 +89,5 @@ private:
     bool m_opening = false; // started from the car; play as soon as it is there
     QElapsedTimer m_openedAt;
     qint64 m_order = 0;
+    QTimer *m_posPoll = nullptr; // re-reads Position while playing (players rarely announce it)
 };

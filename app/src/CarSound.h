@@ -54,11 +54,14 @@ private:
         QElapsedTimer since;
         int moves = 0;
         bool leave = false;
+        bool call = false;   // a call's sound: while it plays, Sailfish mutes the music on purpose
+        bool fromNull = false; // said once: taken from Sailfish's silent output
     };
 
     void open();
     void close();
     void readPipe();
+    void noteDown(); // a failed try; after a few, ask systemd to start PulseAudio again
     void say(const QString &line); // from any thread
 
     // On PulseAudio's thread, or with its lock held.
@@ -69,9 +72,13 @@ private:
     void list();
     void consider(const pa_sink_input_info &info);
     QString homeFor(const QString &wanted) const;
+    bool callActive() const;
     void done(pa_operation *op);
 
     bool m_wanted = false;
+    int m_downCount = 0;  // failed tries in a row
+    int m_restarts = 0;   // times we asked systemd to start PulseAudio
+    QElapsedTimer m_lastRestart;
     int m_rate = 48000;
     int m_channels = 2;
     int m_caught = 0;

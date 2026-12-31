@@ -52,6 +52,7 @@ bool VideoSource::start(int width, int height, int fps, QString *error)
     m_dirty = true;
     m_busy = false;
     m_running = true;
+    m_paused = false;
     m_clock.start();
     m_lastMs = 0;
     m_thread.start();
@@ -70,10 +71,21 @@ void VideoSource::stop()
     m_worker.encoder.close();
 }
 
+void VideoSource::setPaused(bool on)
+{
+    if (on == m_paused)
+        return;
+    m_paused = on;
+    if (!on) {
+        m_dirty = true;
+        requestKeyframe(); // the car last saw another encoder's pictures
+    }
+}
+
 void VideoSource::onTimer()
 {
     const qint64 now = m_clock.elapsed();
-    if (m_busy || (!m_dirty && now - m_lastMs < kRepeatMs) || (m_ready && !m_ready()))
+    if (m_paused || m_busy || (!m_dirty && now - m_lastMs < kRepeatMs) || (m_ready && !m_ready()))
         return;
     if (m_dirty && m_paint)
         m_paint(&m_image);
@@ -89,6 +101,6 @@ void VideoSource::onEncoded(int run, const QByteArray &data, qint64 ptsUs)
     if (!m_running || run != m_run)
         return;
     m_busy = false;
-    if (!data.isEmpty())
+    if (!data.isEmpty() && !m_paused)
         emit accessUnit(data, ptsUs);
 }

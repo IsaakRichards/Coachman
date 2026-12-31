@@ -421,11 +421,13 @@ void MapView::paintLine(QPainter &p, const Camera &cam, const QRectF &area, cons
     {
         QPointF at;
         double w;
+        double along; // metres from the start, to look up traffic
     };
     QVector<Point> points;
     const QRectF reach = area.adjusted(-area.width(), -area.height(), area.width(), area.height());
-    const auto add = [&](const QPointF &world, bool must) {
+    const auto add = [&](const QPointF &world, double along, bool must) {
         Point pt;
+        pt.along = along;
         pt.w = cam.project(world, &pt.at);
         if (pt.w < 0.3)
             pt.w = -1; // behind us
@@ -435,9 +437,9 @@ void MapView::paintLine(QPainter &p, const Camera &cam, const QRectF &area, cons
             return;
         points.append(pt);
     };
-    add(m_choices.isEmpty() && m_follower->onRoute() ? m_pos : r.at(from), true);
+    add(m_choices.isEmpty() && m_follower->onRoute() ? m_pos : r.at(from), from, true);
     for (int i = r.segmentAt(from) + 1; i < r.line.size(); ++i)
-        add(r.line[i], i + 1 == r.line.size());
+        add(r.line[i], i < r.along.size() ? r.along[i] : from, i + 1 == r.line.size());
     const MapColors &c = colors();
     for (int pass = 0; pass < 2; ++pass) {
         QPen pen(chosen ? (pass ? c.route : c.routeEdge) : (pass ? c.other : c.otherEdge));
@@ -446,6 +448,13 @@ void MapView::paintLine(QPainter &p, const Camera &cam, const QRectF &area, cons
             const Point &a = points[i], &b = points[i + 1];
             if (a.w < 0 || b.w < 0 || !QRectF(a.at, b.at).normalized().adjusted(-1, -1, 1, 1).intersects(reach))
                 continue;
+            if (pass && chosen) { // the fill: tint it by live traffic, like other maps do
+                const int level = r.congestionAt((a.along + b.along) / 2);
+                pen.setColor(level >= 3 ? QColor(0xd6, 0x32, 0x1e)        // heavy: red
+                                        : level == 2 ? QColor(0xe8, 0x82, 0x0c)  // orange
+                                                     : level == 1 ? QColor(0xf2, 0xc2, 0x00) // slow: amber
+                                                                  : c.route);               // clear
+            }
             pen.setWidthF((m_overview ? (pass ? 6.5 : 9.5) : pass ? 11 : 15) * cam.unit / std::sqrt((a.w + b.w) / 2));
             p.setPen(pen);
             p.drawLine(a.at, b.at);

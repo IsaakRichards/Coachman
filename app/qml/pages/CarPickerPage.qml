@@ -11,21 +11,21 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: "Refresh"
+                text: qsTr("Refresh")
                 onClicked: page.devices = coachman.pairedDevices()
             }
         }
 
         header: Column {
             width: parent.width
-            PageHeader { title: "Pick your car" }
+            PageHeader { title: qsTr("Pick your car") }
             Label {
                 x: Theme.horizontalPageMargin
                 width: parent.width - 2 * Theme.horizontalPageMargin
                 wrapMode: Text.Wrap
                 color: Theme.secondaryHighlightColor
                 font.pixelSize: Theme.fontSizeSmall
-                text: "Pair the phone with the car in Bluetooth settings first. Coachman then asks the car to start wireless Android Auto."
+                text: qsTr("Pair the phone with the car in Bluetooth settings first. Coachman then asks the car to start wireless Android Auto.")
             }
         }
 
@@ -40,7 +40,7 @@ Page {
                 anchors.verticalCenter: parent.verticalCenter
                 Label { text: modelData.name || modelData.address }
                 Label {
-                    text: modelData.address + (modelData.connected ? " · connected" : "")
+                    text: modelData.address + (modelData.connected ? qsTr(" · connected") : "")
                     font.pixelSize: Theme.fontSizeExtraSmall
                     color: Theme.secondaryColor
                 }
@@ -49,8 +49,8 @@ Page {
 
         ViewPlaceholder {
             enabled: page.devices.length === 0
-            text: "No paired devices"
-            hintText: "Pair with your car in Settings → Bluetooth"
+            text: qsTr("No paired devices")
+            hintText: qsTr("Pair with your car in Settings → Bluetooth")
         }
     }
 }

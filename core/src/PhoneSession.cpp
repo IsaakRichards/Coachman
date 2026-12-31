@@ -6,6 +6,7 @@
 #include "coachman/Protobuf.h"
 
 #include <algorithm>
+#include <cctype>
 
 namespace coachman {
 
@@ -15,6 +16,7 @@ constexpr int kAvSetupWait = 1;
 constexpr int kFocusProjected = 1;
 constexpr int kFocusNative = 2;
 constexpr int kFocusProjectedNoInput = 4;
+constexpr int kAckReportTicks = 5; // one report of the car's video acks, this long after the picture starts
 constexpr int kShutdownQuit = 1;
 constexpr uint32_t kAudioSlack = 4;           // cars acknowledge sound in bursts
 constexpr int64_t kAudioAckWaitUs = 2000000;  // then the car is taken not to acknowledge it
@@ -105,6 +107,16 @@ bool PhoneSession::start()
     m_videoReady = m_videoStarted = false;
     m_videoSession = 0;
     m_waitTicks = -1;
+    m_ackReportTicks = -1;
+    m_framesAcked = 0;
+    m_seen.clear();
+    m_sensorChannel = m_bluetoothChannel = -1;
+    m_sensorQueue.clear();
+    m_sensorPending = 0;
+    m_sensorWaitTicks = -1;
+    m_otherChannels.clear();
+    m_traffic.clear();
+    m_videoAckUs = m_soundAckUs = m_pingAnswerUs = -1;
     m_recentlySent.clear();
     for (Audio &a : m_audio)
         a = Audio();
@@ -128,6 +140,7 @@ void PhoneSession::send(const Message &m)
                       && (m.id() == ControlMsg::PingRequest || m.id() == ControlMsg::PingResponse);
     if (!media && !ping) {
         const std::string name = m.channel == kControlChannel || m.control ? controlName(m.id()) : "";
+        note("phone " + hex16(m.id()) + (name.empty() ? "" : " " + name) + " ch" + std::to_string(m.channel));
         m_recentlySent.push_back(hex16(m.id()) + (name.empty() ? "" : " " + name) + " on channel "
                                  + std::to_string(m.channel));
         if (m_recentlySent.size() > 4)
@@ -155,6 +168,30 @@ void PhoneSession::tick(int64_t nowUs)
     // A head unit that says "wait" and then nothing more would otherwise never get video.
     if (m_waitTicks >= 0 && ++m_waitTicks >= 2 && !m_videoReady)
         onVideoReady();
+    m_clockUs = nowUs;
+    // A car that never answers opening one of the extra services must not hold up the rest.
+    if (m_state == State::OpeningChannels && m_openIndex < m_channelsToOpen.size() && ++m_openWaitTicks >= 3) {
+        const uint32_t ch = m_channelsToOpen[m_openIndex];
+        const bool extra = int(ch) == m_sensorChannel || int(ch) == m_bluetoothChannel
+                           || std::find(m_otherChannels.begin(), m_otherChannels.end(), ch) != m_otherChannels.end();
+        if (extra) {
+            log("the car did not answer opening channel " + std::to_string(ch) + "; going on without it");
+            if (int(ch) == m_sensorChannel)
+                m_sensorChannel = -1;
+            if (int(ch) == m_bluetoothChannel)
+                m_bluetoothChannel = -1;
+            ++m_openIndex;
+            openNextChannel();
+        }
+    }
+    if (m_sensorWaitTicks >= 0 && ++m_sensorWaitTicks >= 2) {
+        log("sensors: no answer about sensor " + std::to_string(m_sensorPending) + "; asking for the next");
+        askNextSensor();
+    }
+    if (m_ackReportTicks >= 0 && ++m_ackReportTicks >= kAckReportTicks) {
+        m_ackReportTicks = -1;
+        log("video: the car has acknowledged " + std::to_string(m_framesAcked) + " frames so far");
+    }
     for (Audio &a : m_audio)
         if (a.waitTicks >= 0 && ++a.waitTicks >= 2 && !a.ready)
             onAudioReady(a);
@@ -188,6 +225,24 @@ void PhoneSession::handle(Message &&m)
         log("ignoring empty message on channel " + std::to_string(m.channel));
         return;
     }
+    // Each kind of message the car sends, once: shows what a car we do not know expects.
+    const uint32_t kind = uint32_t(m.channel) << 16 | m.id();
+    if (std::find(m_seen.begin(), m_seen.end(), kind) == m_seen.end()) {
+        m_seen.push_back(kind);
+        const std::string name = m.channel == kControlChannel || m.control ? controlName(m.id()) : "";
+        log("car sent " + hex16(m.id()) + (name.empty() ? "" : " (" + name + ")") + " on channel "
+            + std::to_string(m.channel) + " (first time)");
+    }
+    if (!m.control && m.id() == AvMsg::MediaAck && int(m.channel) == m_videoChannel)
+        m_videoAckUs = m_clockUs;
+    else if (!m.control && m.id() == AvMsg::MediaAck && audioOn(m.channel))
+        m_soundAckUs = m_clockUs;
+    else if (m.channel == kControlChannel && m.id() == ControlMsg::PingResponse)
+        m_pingAnswerUs = m_clockUs;
+    else if (m_sensorChannel >= 0 && int(m.channel) == m_sensorChannel && m.id() == SensorMsg::Batch)
+        ; // the car's sensors report all the time; they would crowd out everything else
+    else if (m.channel != kControlChannel || m.id() != ControlMsg::PingRequest)
+        note("car " + hex16(m.id()) + " ch" + std::to_string(m.channel));
     if (m.channel == kControlChannel)
         handleControl(m);
     else if (m.control)
@@ -200,6 +255,12 @@ void PhoneSession::handle(Message &&m)
         handleAudio(*a, m);
     else if (int(m.channel) == m_mic.channel)
         handleMicrophone(m);
+    else if (m_sensorChannel >= 0 && int(m.channel) == m_sensorChannel)
+        handleSensors(m);
+    else if (m_bluetoothChannel >= 0 && int(m.channel) == m_bluetoothChannel)
+        handleBluetooth(m);
+    else if (std::find(m_otherChannels.begin(), m_otherChannels.end(), m.channel) != m_otherChannels.end())
+        return; // opened as the official phone does; the first of each kind is logged above
     else
         logUnhandled("service", m);
 }
@@ -282,6 +343,28 @@ void PhoneSession::handleControl(const Message &m)
             m_inputChannel = int(input->id);
             m_channelsToOpen.push_back(input->id);
         }
+        // Everything the car offers, in its words. The official phone opens all of it, and a
+        // car may wait for some of it before it shows the phone (sensors, Bluetooth).
+        for (const ChannelInfo &c : m_discovery.channels) {
+            log("car offers channel " + std::to_string(c.id) + ": " + c.describe());
+            if (c.id == 0 || int(c.id) == m_videoChannel || int(c.id) == m_inputChannel)
+                continue;
+            if (c.kind == ChannelInfo::Kind::AvOutput || c.kind == ChannelInfo::Kind::AvInput)
+                continue; // sound and the microphone are opened when they are set up
+            if (c.serviceField == 11 || c.serviceField == 12 || c.serviceField == 13) {
+                // The official phone leaves the media browser, notifications and unknown vendor
+                // extensions closed; a car may wait on one that is opened and never spoken to.
+                log("leaving channel " + std::to_string(c.id) + " (" + c.describe() + ") closed, as the official phone does");
+                continue;
+            }
+            if (c.kind == ChannelInfo::Kind::Sensor && m_sensorChannel < 0)
+                m_sensorChannel = int(c.id);
+            else if (c.kind == ChannelInfo::Kind::Bluetooth && m_bluetoothChannel < 0)
+                m_bluetoothChannel = int(c.id);
+            else
+                m_otherChannels.push_back(c.id);
+            m_channelsToOpen.push_back(c.id);
+        }
         for (const ChannelInfo &c : m_discovery.channels) {
             if (c.kind != ChannelInfo::Kind::AvOutput || c.isVideo())
                 continue;
@@ -345,6 +428,7 @@ void PhoneSession::openNextChannel()
         return;
     }
     const uint32_t id = m_channelsToOpen[m_openIndex];
+    m_openWaitTicks = 0;
     PbWriter req;
     req.int64(1, 0).int64(2, int64_t(id)); // priority, channel_id
     send(Message(uint8_t(id), ControlMsg::ChannelOpenRequest, true, true, req.data()));
@@ -395,9 +479,141 @@ void PhoneSession::handleChannelControl(const Message &m)
         log("head unit refused channel " + std::to_string(m.channel) + "; continuing without it");
         if (int(m.channel) == m_inputChannel)
             m_inputChannel = -1;
+        if (int(m.channel) == m_sensorChannel)
+            m_sensorChannel = -1;
+        if (int(m.channel) == m_bluetoothChannel)
+            m_bluetoothChannel = -1;
+    } else {
+        onServiceOpened(m.channel);
     }
     ++m_openIndex;
     openNextChannel();
+}
+
+void PhoneSession::note(const std::string &line)
+{
+    m_traffic.push_back(std::to_string(m_clockUs / 1000000 % 1000) + "s " + line);
+    if (m_traffic.size() > 24)
+        m_traffic.erase(m_traffic.begin());
+}
+
+std::string PhoneSession::recentTraffic() const
+{
+    auto ago = [this](int64_t us) {
+        return us >= 0 ? std::to_string((m_clockUs - us) / 1000000) + " s before" : std::string("never");
+    };
+    std::string s = "last video ack " + ago(m_videoAckUs) + ", last sound ack " + ago(m_soundAckUs)
+                    + ", last ping answer " + ago(m_pingAnswerUs) + "; last messages:";
+    for (const std::string &t : m_traffic)
+        s += " | " + t;
+    return s;
+}
+
+void PhoneSession::onServiceOpened(uint32_t channel)
+{
+    const ChannelInfo *info = nullptr;
+    for (const ChannelInfo &c : m_discovery.channels)
+        if (c.id == channel)
+            info = &c;
+    if (!info)
+        return;
+    if (int(channel) == m_sensorChannel) {
+        // Driving status and night mode first, as the official phone does, then the rest the
+        // car offers. One at a time: some cars handle one request at a time.
+        static const int wanted[] = {SensorMsg::kDrivingStatus, SensorMsg::kNightMode, 1, 3, 8, 7, 2, 6};
+        m_sensorQueue.clear();
+        for (int t : wanted)
+            if (std::find(info->sensorTypes.begin(), info->sensorTypes.end(), t) != info->sensorTypes.end())
+                m_sensorQueue.push_back(t);
+        for (int t : info->sensorTypes)
+            if (std::find(m_sensorQueue.begin(), m_sensorQueue.end(), t) == m_sensorQueue.end())
+                m_sensorQueue.push_back(t);
+        askNextSensor();
+    } else if (int(channel) == m_bluetoothChannel) {
+        if (info->carBluetoothAddress == "SKIP_THIS_BLUETOOTH") {
+            log("Bluetooth: the car says to skip it");
+            return;
+        }
+        std::string phone = m_config.bluetoothAddress;
+        std::transform(phone.begin(), phone.end(), phone.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+        if (phone.size() != 17) {
+            log("Bluetooth: this phone's own address is unknown, so the car is not told which phone this is");
+            return;
+        }
+        const std::vector<int> &offered = info->pairingMethods;
+        auto offers = [&](int m) { return std::find(offered.begin(), offered.end(), m) != offered.end(); };
+        const int method = offers(BluetoothMsg::kNumericComparison) ? BluetoothMsg::kNumericComparison
+                           : offers(BluetoothMsg::kPin)             ? BluetoothMsg::kPin
+                           : !offered.empty()                       ? offered.front()
+                                                                    : BluetoothMsg::kNumericComparison;
+        log("Bluetooth: telling the car (" + info->carBluetoothAddress + ") that this phone is " + phone
+            + ", pairing method " + std::to_string(method));
+        PbWriter req;
+        req.string(1, phone).int64(2, method);
+        send(Message(uint8_t(channel), BluetoothMsg::PairingRequest, false, true, req.data()));
+    }
+}
+
+void PhoneSession::askNextSensor()
+{
+    m_sensorPending = 0;
+    m_sensorWaitTicks = -1;
+    if (m_sensorChannel < 0 || m_sensorQueue.empty())
+        return;
+    m_sensorPending = m_sensorQueue.front();
+    m_sensorQueue.erase(m_sensorQueue.begin());
+    m_sensorWaitTicks = 0;
+    // Sensors that report many times a second: no faster than every 500 ms.
+    const bool fast = m_sensorPending == 14 || m_sensorPending == 19 || m_sensorPending == 20 || m_sensorPending == 21;
+    PbWriter req;
+    req.int64(1, m_sensorPending).int64(2, fast ? 500 : 0);
+    send(Message(uint8_t(m_sensorChannel), SensorMsg::Request, false, true, req.data()));
+}
+
+void PhoneSession::handleSensors(const Message &m)
+{
+    switch (m.id()) {
+    case SensorMsg::Response:
+    case SensorMsg::Error: {
+        const int64_t status = readVarintField(m.body(), m.bodySize(), 1, 0);
+        log("sensors: the car " + std::string(m.id() == SensorMsg::Error ? "reported an error" : "answered")
+            + " about sensor " + std::to_string(m_sensorPending) + ", status " + std::to_string(status));
+        if (m_sensorPending)
+            askNextSensor();
+        break;
+    }
+    case SensorMsg::Batch:
+        break; // not used yet; the first one is logged above
+    default:
+        logUnhandled("sensor", m);
+        break;
+    }
+}
+
+void PhoneSession::handleBluetooth(const Message &m)
+{
+    switch (m.id()) {
+    case BluetoothMsg::PairingResponse: {
+        const int64_t status = readVarintField(m.body(), m.bodySize(), 1, 0);
+        const bool already = readVarintField(m.body(), m.bodySize(), 2, 0) != 0;
+        log("Bluetooth: the car answered" + std::string(status == kStatusOk ? "" : " with status " + std::to_string(status))
+            + (already ? ": already paired with this phone" : ": not paired with this phone yet"));
+        break;
+    }
+    case BluetoothMsg::AuthData: {
+        std::string code;
+        PbReader r(m.body(), m.bodySize());
+        PbField f;
+        while (r.next(f))
+            if (f.number == 1 && f.type == WireType::LengthDelimited)
+                code = f.asString();
+        log("Bluetooth: the car shows the code " + code + " to pair; accept it on the phone if it asks");
+        break;
+    }
+    default:
+        logUnhandled("bluetooth", m);
+        break;
+    }
 }
 
 void PhoneSession::onChannelsOpen()
@@ -759,6 +975,9 @@ void PhoneSession::handleVideo(const Message &m)
         if (acked < 1)
             acked = 1;
         m_unacked = acked >= int64_t(m_unacked) ? 0 : m_unacked - uint32_t(acked);
+        if (m_framesAcked == 0)
+            log("video: the car acknowledged its first frame");
+        m_framesAcked += uint32_t(acked);
         break;
     }
     default:
@@ -803,6 +1022,8 @@ void PhoneSession::setVideoFocus(int mode)
         if (!m_videoStarted)
             startVideo();
         setState(State::Streaming);
+        if (changed && m_framesAcked == 0 && m_ackReportTicks < 0)
+            m_ackReportTicks = 0;
     } else if (mode == kFocusNative) {
         stopVideo(); // the car may drop its decoder; a new START brings it back
     }

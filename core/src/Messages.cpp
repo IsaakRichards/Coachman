@@ -176,22 +176,109 @@ static void parseInputChannel(const PbField &field, ChannelInfo &ch)
     }
 }
 
+// Varints in a field that may be packed (one length-delimited run) or repeated one by one.
+static void readVarints(const PbField &f, std::vector<int> &out)
+{
+    if (f.type == WireType::Varint) {
+        out.push_back(int(int64_t(f.varint)));
+        return;
+    }
+    if (f.type != WireType::LengthDelimited)
+        return;
+    const uint8_t *p = f.data, *end = f.data + f.size;
+    while (p < end) {
+        uint64_t v = 0;
+        int shift = 0;
+        while (p < end && shift < 64) {
+            const uint8_t b = *p++;
+            v |= uint64_t(b & 0x7f) << shift;
+            shift += 7;
+            if (!(b & 0x80))
+                break;
+        }
+        out.push_back(int(int64_t(v))); // -1 ("unavailable") comes as a 64-bit varint
+    }
+}
+
+// SensorSourceService: 1 repeated Sensor {1: type}.
+static void parseSensorService(const PbField &field, ChannelInfo &ch)
+{
+    PbReader r(field.data, field.size);
+    PbField f;
+    while (r.next(f)) {
+        if (f.number == 1 && f.type == WireType::LengthDelimited) {
+            const int64_t type = readVarintField(f.data, f.size, 1, 0);
+            if (type > 0)
+                ch.sensorTypes.push_back(int(type));
+        }
+    }
+}
+
+// BluetoothService: 1 car address, 2 packed pairing methods.
+static void parseBluetoothService(const PbField &field, ChannelInfo &ch)
+{
+    PbReader r(field.data, field.size);
+    PbField f;
+    while (r.next(f)) {
+        if (f.number == 1 && f.type == WireType::LengthDelimited)
+            ch.carBluetoothAddress = f.asString();
+        else if (f.number == 2)
+            readVarints(f, ch.pairingMethods);
+    }
+}
+
 static void parseChannel(const PbField &field, ChannelInfo &ch)
 {
     PbReader r(field.data, field.size);
     PbField f;
     while (r.next(f)) {
+        if (f.number >= 2 && ch.serviceField == 0)
+            ch.serviceField = int(f.number);
         switch (f.number) {
         case 1: ch.id = uint32_t(f.varint); break;
-        case 2: ch.kind = ChannelInfo::Kind::Sensor; break;
+        case 2: ch.kind = ChannelInfo::Kind::Sensor; parseSensorService(f, ch); break;
         case 3: ch.kind = ChannelInfo::Kind::AvOutput; parseAvChannel(f, ch); break;
         case 4: ch.kind = ChannelInfo::Kind::Input; parseInputChannel(f, ch); break;
         case 5: ch.kind = ChannelInfo::Kind::AvInput; parseMicrophone(f, ch); break;
-        case 6: ch.kind = ChannelInfo::Kind::Bluetooth; break;
+        case 6: ch.kind = ChannelInfo::Kind::Bluetooth; parseBluetoothService(f, ch); break;
         case 8: ch.kind = ChannelInfo::Kind::Navigation; break;
         case 12: ch.kind = ChannelInfo::Kind::Vendor; break;
         default: break;
         }
+    }
+}
+
+std::string ChannelInfo::describe() const
+{
+    auto list = [](const std::vector<int> &v) {
+        std::string s;
+        for (int x : v)
+            s += (s.empty() ? "" : " ") + std::to_string(x);
+        return s;
+    };
+    switch (serviceField) {
+    case 2: return "sensors (" + list(sensorTypes) + ")";
+    case 3:
+        if (isVideo()) {
+            std::string s = "video";
+            for (const VideoConfig &v : videoConfigs)
+                s += " " + std::to_string(v.width()) + "x" + std::to_string(v.height()) + "@" + std::to_string(v.framesPerSecond());
+            return s;
+        }
+        return "sound, type " + std::to_string(audioType);
+    case 4: return "input, " + std::to_string(keycodes.size()) + " keys, touch " + std::to_string(touchWidth) + "x"
+                   + std::to_string(touchHeight);
+    case 5: return "microphone";
+    case 6: return "bluetooth " + carBluetoothAddress + " (pairing " + list(pairingMethods) + ")";
+    case 7: return "radio";
+    case 8: return "navigation status";
+    case 9: return "media playback status";
+    case 10: return "phone status";
+    case 11: return "media browser";
+    case 12: return "vendor extension";
+    case 13: return "notifications";
+    case 14: return "wifi projection";
+    default: return "service " + std::to_string(serviceField);
     }
 }
 
@@ -263,7 +350,21 @@ Bytes encodeServiceDiscovery(const ServiceDiscovery &sd)
             }
             c.message(5, mic);
         } else if (ch.kind == ChannelInfo::Kind::Sensor) {
-            c.message(2, PbWriter());
+            PbWriter sensors;
+            for (int t : ch.sensorTypes) {
+                PbWriter one;
+                one.uint(1, uint64_t(t));
+                sensors.message(1, one);
+            }
+            c.message(2, sensors);
+        } else if (ch.kind == ChannelInfo::Kind::Bluetooth) {
+            PbWriter bt;
+            bt.string(1, ch.carBluetoothAddress);
+            for (int m : ch.pairingMethods)
+                bt.int64(2, m);
+            c.message(6, bt);
+        } else if (ch.serviceField > 6) {
+            c.message(uint32_t(ch.serviceField), PbWriter()); // navigation status, phone status, ...: empty is enough here
         }
         w.message(1, c);
     }

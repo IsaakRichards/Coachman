@@ -16,8 +16,11 @@
 #include <functional>
 
 class QNetworkAccessManager;
+class QNetworkReply;
 class QNetworkRequest;
 class QTimer;
+class GoogleTraffic;
+class Cameras;
 
 // What the car screen says during a drive.
 struct NavState
@@ -34,6 +37,9 @@ struct NavState
     QString speedUnit; // "mph"
     int limit = 0;     // in that unit; 0: unknown
     bool speeding = false;
+    int cameraDistance = 0; // metres to a camera ahead, 0: none in range
+    int cameraType = 0;     // 1 speed, 2 red-light, 3 average-speed section
+    int cameraLimit = 0;    // its limit in the speed unit, 0: unknown
 };
 
 // What the car screen shows before a drive: the routes to choose from are on the map.
@@ -42,12 +48,14 @@ struct PlanState
     struct Option
     {
         QString minutes, distance, via;
+        QString delay; // extra time from current traffic ("5 min"), empty if none/unknown
     };
     bool active = false;
     bool asStop = false;    // on the way to where we are going already
     bool canSwitch = false; // between a stop and a new destination
     QString place, detail;
     QString message;        // instead of the options
+    QString trafficStatus;  // "Checking traffic…" while asking Google, empty once done/failed
     QVector<Option> options;
     int chosen = 0;
 };
@@ -61,7 +69,12 @@ class Navigator : public QObject
     Q_PROPERTY(QString destination READ destination NOTIFY changed)
     Q_PROPERTY(bool demo READ demo WRITE setDemo NOTIFY changed)
     Q_PROPERTY(bool voice READ voice WRITE setVoice NOTIFY changed) // spoken directions
+    Q_PROPERTY(bool sayStreets READ sayStreets WRITE setSayStreets NOTIFY changed) // speak road names
     Q_PROPERTY(int colours READ colours WRITE setColours NOTIFY changed) // 0: by the sun, 1: day, 2: night
+    Q_PROPERTY(bool avoidTolls READ avoidTolls WRITE setAvoidTolls NOTIFY changed)
+    Q_PROPERTY(bool traffic READ traffic WRITE setTraffic NOTIFY changed) // live traffic from Google (experimental)
+    Q_PROPERTY(bool routeChoice READ routeChoice WRITE setRouteChoice NOTIFY changed) // offer alternative routes
+    Q_PROPERTY(bool cameras READ cameras WRITE setCameras NOTIFY changed) // speed-camera warnings (OSM)
     Q_PROPERTY(bool searching READ searching NOTIFY resultsChanged)
     Q_PROPERTY(QString searchMessage READ searchMessage NOTIFY resultsChanged)
     Q_PROPERTY(QVariantList results READ results NOTIFY resultsChanged)
@@ -79,8 +92,18 @@ public:
     void setDemo(bool on);
     bool voice() const;
     void setVoice(bool on);
+    bool sayStreets() const;
+    void setSayStreets(bool on);
     int colours() const;
     void setColours(int mode);
+    bool avoidTolls() const;
+    void setAvoidTolls(bool on);
+    bool traffic() const;
+    void setTraffic(bool on);
+    bool routeChoice() const;
+    void setRouteChoice(bool on);
+    bool cameras() const;
+    void setCameras(bool on);
     bool moving() const { return m_speed > 2.5; } // no time to type
     bool searching() const { return m_searching; }
     QString searchMessage() const { return m_searchMessage; }
@@ -130,15 +153,21 @@ signals:
     void planChanged();
     void speak(const QString &text);
     void logLine(const QString &line);
+    void cameraAlert(); // a camera just came into warning range (play a chime once)
 
 private:
     void applyFix(const LatLon &pos, double accuracy, double course, double speed);
     void requestRoute();
     void requestPlan();
+    void askTraffic(); // live-traffic factor for the current trip, applied to the ETA
+    void updateCameras(); // nearest camera ahead -> warning state + chime, from the current fix
     void requestLimits();
     void adopt(const Route &route, bool rerouted);
     void remember(const QVariantMap &place);
     QUrl routeUrl(const QVector<LatLon> &points, int alternatives) const;
+    // Sends a route query: the normal OSRM server, or Valhalla with tolls avoided when
+    // that is asked for (Valhalla's osrm output format parses with Route::fromOsrm).
+    QNetworkReply *sendRoute(const QVector<LatLon> &points, int alternatives);
     void ask(const QNetworkRequest &request, const std::function<void(bool ok, const QByteArray &)> &answer);
     void askNominatim(const QString &query, double degrees, const QString &unnamed, const QStringList &kinds);
     void askTiles(const QStringList &kinds, const QString &unnamed);
@@ -173,6 +202,15 @@ private:
     int m_planRequest = 0;
     bool m_wantRoute = false; // as soon as there is a position
     int m_routeRequest = 0;
+    bool m_tollFallback = false; // toll-free (Valhalla) routing failed; use the normal router this trip
+    GoogleTraffic *m_traffic = nullptr;
+    Cameras *m_cameras = nullptr;
+    int m_camDist = 0, m_camType = 0, m_camLimit = 0; // current warning; m_camLimit in km/h
+    QString m_camWarnKey;                             // identity of the warned camera, for one chime
+    double m_trafficFactor = 1.0; // multiplies the free-flow time to the live one, when known
+    double m_planFactor = 1.0;    // same, for the routes shown to choose from before a drive
+    double m_planJamDelay = 0;    // seconds of delay from the jams spread along the whole route
+    bool m_planTrafficBusy = false; // a traffic request for the plan is in flight
     bool m_routing = false;
     qint64 m_lastRouteMs = 0;
     QString m_message;

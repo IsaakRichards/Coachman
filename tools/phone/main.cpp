@@ -5,7 +5,9 @@
 // test against coachman-fakehu, or Google's Desktop Head Unit (port 5277),
 // before going near the car.
 //
-//   coachman-phone HOST [PORT] [--cert phone.pem --key phone.key] [--h264 clip.h264]
+//   coachman-phone HOST [PORT] [--cert phone.pem --key phone.key] [--h264 clip.h264] [--bt AA:BB:CC:DD:EE:FF]
+//
+// --bt is the phone's Bluetooth address, announced to cars that offer a Bluetooth service.
 //
 // Make a test clip (single slice per frame, baseline profile):
 //   ffmpeg -f lavfi -i testsrc=size=800x480:rate=30 -t 20 -pix_fmt yuv420p -c:v libx264
@@ -53,16 +55,17 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::vector<std::string> pos;
-    std::string certPath, keyPath, clipPath;
+    std::string certPath, keyPath, clipPath, btAddress;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--cert" && i + 1 < argc) certPath = argv[++i];
         else if (a == "--key" && i + 1 < argc) keyPath = argv[++i];
         else if (a == "--h264" && i + 1 < argc) clipPath = argv[++i];
+        else if (a == "--bt" && i + 1 < argc) btAddress = argv[++i];
         else pos.push_back(a);
     }
     if (pos.empty()) {
-        std::fprintf(stderr, "usage: %s HOST [PORT] [--cert phone.pem --key phone.key] [--h264 clip.h264]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s HOST [PORT] [--cert phone.pem --key phone.key] [--h264 clip.h264] [--bt AA:BB:CC:DD:EE:FF]\n", argv[0]);
         return 2;
     }
     const std::string host = pos[0];
@@ -70,6 +73,7 @@ int main(int argc, char **argv)
 
     PhoneSession::Config cfg;
     cfg.deviceName = "Coachman (PC)";
+    cfg.bluetoothAddress = btAddress;
     if (!certPath.empty()) {
         cfg.certPem = readFile(certPath);
         cfg.keyPem = readFile(keyPath);
@@ -129,6 +133,7 @@ int main(int argc, char **argv)
     bool configSent = false;
     const auto t0 = std::chrono::steady_clock::now();
     auto lastFrame = t0;
+    auto lastTick = t0;
 
     while (alive && session.state() != PhoneSession::State::Failed && session.state() != PhoneSession::State::Closed) {
         pollfd p{fd, POLLIN, 0};
@@ -138,6 +143,12 @@ int main(int argc, char **argv)
             if (n <= 0)
                 break;
             session.onBytes(buf, size_t(n));
+        }
+        // Once a second, as the app does: pings, and the waits for cars that stay silent.
+        const auto tickNow = std::chrono::steady_clock::now();
+        if (tickNow - lastTick >= std::chrono::seconds(1)) {
+            lastTick = tickNow;
+            session.tick(std::chrono::duration_cast<std::chrono::microseconds>(tickNow - t0).count());
         }
 
         if (clip.empty() || !focused || !session.canSendVideo())

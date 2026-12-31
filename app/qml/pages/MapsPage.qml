@@ -24,11 +24,11 @@ Page {
 
         PullDownMenu {
             MenuItem {
-                text: navigator.demo ? "Turn demo drive off" : "Turn demo drive on"
+                text: navigator.demo ? qsTr("Turn demo drive off") : qsTr("Turn demo drive on")
                 onClicked: navigator.demo = !navigator.demo
             }
             MenuItem {
-                text: "End route"
+                text: qsTr("End route")
                 visible: navigator.destination.length > 0
                 onClicked: navigator.stop()
             }
@@ -41,8 +41,8 @@ Page {
                 id: top
                 width: parent.width
                 PageHeader {
-                    title: "Maps"
-                    description: navigator.hasFix ? "" : "Waiting for GPS"
+                    title: qsTr("Maps")
+                    description: navigator.hasFix ? "" : qsTr("Waiting for GPS")
                 }
                 Label {
                     x: Theme.horizontalPageMargin
@@ -51,7 +51,7 @@ Page {
                     wrapMode: Text.Wrap
                     color: Theme.highlightColor
                     text: navigator.message.length ? navigator.message
-                                                   : navigator.navigating ? "Driving to " + navigator.destination : ""
+                                                   : navigator.navigating ? qsTr("Driving to %1").arg(navigator.destination) : ""
                 }
                 Label {
                     x: Theme.horizontalPageMargin
@@ -60,7 +60,7 @@ Page {
                     wrapMode: Text.Wrap
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.secondaryHighlightColor
-                    text: "Demo drive: the map follows the route by itself, without the car moving."
+                    text: qsTr("Demo drive: the map follows the route by itself, without the car moving.")
                 }
                 Item { width: 1; height: searchField.height } // the field lies here
             }
@@ -76,10 +76,10 @@ Page {
                 searchField.focus = false
             }
             menu: ContextMenu {
-                MenuItem { text: "Save as Home"; onClicked: navigator.save("home", item.place) }
-                MenuItem { text: "Save as Work"; onClicked: navigator.save("work", item.place) }
+                MenuItem { text: qsTr("Save as Home"); onClicked: navigator.save("home", item.place) }
+                MenuItem { text: qsTr("Save as Work"); onClicked: navigator.save("work", item.place) }
                 MenuItem {
-                    text: "Forget"
+                    text: qsTr("Forget")
                     visible: !page.showResults
                     onClicked: navigator.forget(item.place)
                 }
@@ -92,7 +92,7 @@ Page {
                     width: parent.width
                     truncationMode: TruncationMode.Fade
                     color: item.highlighted ? Theme.highlightColor : Theme.primaryColor
-                    text: (item.place.kind === "home" ? "Home: " : item.place.kind === "work" ? "Work: " : "") + item.place.name
+                    text: (item.place.kind === "home" ? qsTr("Home: ") : item.place.kind === "work" ? qsTr("Work: ") : "") + item.place.name
                 }
                 Label {
                     width: parent.width
@@ -106,8 +106,8 @@ Page {
 
         ViewPlaceholder {
             enabled: list.count === 0 && !navigator.searching
-            text: page.showResults ? navigator.searchMessage : "Where to?"
-            hintText: page.showResults ? "" : "Search for a place. Hold one to save it as Home or Work."
+            text: page.showResults ? navigator.searchMessage : qsTr("Where to?")
+            hintText: page.showResults ? "" : qsTr("Search for a place. Hold one to save it as Home or Work.")
         }
         BusyIndicator {
             anchors.centerIn: parent
@@ -121,7 +121,7 @@ Page {
             // A header is made anew when the list changes, and would lose the focus.
             y: list.headerItem ? list.headerItem.y + list.headerItem.height - height : 0
             width: list.width
-            placeholderText: "Place or address"
+            placeholderText: qsTr("Place or address")
             inputMethodHints: Qt.ImhNoPredictiveText
             onTextChanged: text.length > 1 ? delay.restart() : navigator.search("")
             EnterKey.iconSource: "image://theme/icon-m-search"

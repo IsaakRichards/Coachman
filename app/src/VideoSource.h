@@ -49,6 +49,9 @@ public:
     bool start(int width, int height, int fps, QString *error);
     void stop();
     bool isRunning() const { return m_running; }
+    // While something else makes the pictures. The clock runs on, for both.
+    void setPaused(bool on);
+    qint64 nowUs() const { return m_clock.nsecsElapsed() / 1000; }
     void requestKeyframe() { m_worker.encoder.requestKeyframe(); }
 
 public slots:
@@ -73,6 +76,7 @@ private:
     qint64 m_lastMs = 0;
     int m_run = 0;
     bool m_running = false;
+    bool m_paused = false;
     bool m_dirty = false;
     bool m_busy = false;
 };

@@ -4,6 +4,15 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
+
+#ifdef COACHMAN_PIPER
+#include "Piper.h"
+
+#ifndef PIPER_DIR
+#define PIPER_DIR "/usr/share/harbour-coachman/piper"
+#endif
+#endif
 
 extern "C" {
 #include "flite.h"
@@ -40,6 +49,46 @@ bool synthesize(const std::string &text, Bytes &pcm, uint32_t &sampleRate)
     }
     delete_wave(wave);
     return n > 0;
+}
+
+#ifdef COACHMAN_PIPER
+namespace {
+bool readable(const std::string &path)
+{
+    std::ifstream f(path);
+    return f.good();
+}
+// The neural model to speak a language with: first one the user downloaded in the app
+// (~/.local/share/harbour-coachman/voices/<lang>.onnx), then a Czech model bundled with
+// the app should a build ship one (none does by default now), else none — the caller
+// uses the English Flite voice.
+std::string piperModelFor(const std::string &lang)
+{
+    const std::string code = lang.substr(0, 2);
+    const char *home = std::getenv("HOME");
+    if (home) {
+        const std::string downloaded = std::string(home) + "/.local/share/harbour-coachman/voices/" + code + ".onnx";
+        if (readable(downloaded))
+            return downloaded;
+    }
+    const std::string bundled = std::string(PIPER_DIR) + "/cs_CZ-kasandra-medium.onnx";
+    if (code == "cs" && readable(bundled))
+        return bundled;
+    return std::string();
+}
+} // namespace
+#endif
+
+bool synthesize(const std::string &text, const std::string &lang, Bytes &pcm, uint32_t &sampleRate)
+{
+#ifdef COACHMAN_PIPER
+    const std::string model = piperModelFor(lang);
+    if (!model.empty() && synthesizePiper(text, model, pcm, sampleRate))
+        return true;
+#else
+    (void)lang;
+#endif
+    return synthesize(text, pcm, sampleRate); // the English voice
 }
 
 } // namespace coachman

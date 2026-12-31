@@ -16,6 +16,7 @@ const char *kAgentPath = "/org/isaakrichards/coachman/connman_agent";
 const char *kWifiTech = "/net/connman/technology/wifi";
 constexpr int kStatusWrongCredentials = -3;
 constexpr int kStatusNetworkUnavailable = -11;
+constexpr int kLookMs = 60000; // cars start their Wi-Fi only when the phone calls
 
 QDBusConnection bus()
 {
@@ -78,7 +79,7 @@ void WifiJoiner::join(const QString &ssid, const QString &passphrase)
     cancel();
     m_ssid = ssid;
     m_passphrase = passphrase;
-    m_scanAttempts = 0;
+    m_looking.start();
     m_pollCount = 0;
     m_active = true;
 
@@ -105,12 +106,11 @@ void WifiJoiner::join(const QString &ssid, const QString &passphrase)
 
 void WifiJoiner::scan()
 {
-    ++m_scanAttempts;
     QDBusMessage msg = QDBusMessage::createMethodCall(kConnman, kWifiTech, "net.connman.Technology", "Scan");
     auto *watcher = new QDBusPendingCallWatcher(bus().asyncCall(msg, 20000), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, join = m_join](QDBusPendingCallWatcher *w) {
         w->deleteLater();
-        if (m_active)
+        if (m_active && join == m_join)
             findAndConnect();
     });
 }
@@ -144,8 +144,11 @@ void WifiJoiner::findAndConnect()
     }
 
     if (m_servicePath.isEmpty()) {
-        if (m_scanAttempts < 4) {
-            scan();
+        if (m_looking.elapsed() < kLookMs) {
+            QTimer::singleShot(1000, this, [this, join = m_join] {
+                if (m_active && join == m_join)
+                    scan();
+            });
         } else {
             m_active = false;
             emit failed(QStringLiteral("The car's Wi-Fi \"%1\" was not found").arg(m_ssid), kStatusNetworkUnavailable);
@@ -206,11 +209,13 @@ void WifiJoiner::finish()
     m_active = false;
     const QVariantMap props = serviceProperties(m_servicePath);
     const QVariantMap ipv4 = toVariantMap(props.value(QStringLiteral("IPv4")));
+    m_netmask = ipv4.value(QStringLiteral("Netmask")).toString();
     emit joined(ipv4.value(QStringLiteral("Address")).toString());
 }
 
 void WifiJoiner::cancel()
 {
+    ++m_join;
     m_active = false;
     m_pollTimer->stop();
     if (m_agentRegistered) {

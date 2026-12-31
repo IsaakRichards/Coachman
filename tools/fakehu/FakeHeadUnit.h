@@ -34,6 +34,13 @@ public:
         bool refusesMicrophone = false; // the request, not the channel
         bool answersMicrophoneSetup = true;
         bool answersFocus = true;    // give the phone the sound whenever it asks
+        bool grantsVideoFocus = true; // show the phone right after the video setup, like OpenAuto;
+                                      // false: never answer by itself
+        // Like a 2016 Honda Accord: offers sensors and Bluetooth (and more), and shows the phone
+        // only once the phone has said over Bluetooth which phone it is.
+        bool waitsForPhoneBluetooth = false;
+        bool answersSensors = true; // false: never answer a sensor request
+        bool answersPhoneStatusOpen = true; // false: never answer opening the phone status channel
     };
 
     struct Stats
@@ -61,6 +68,9 @@ public:
         int microphoneAcks = 0;
         std::vector<int> voiceSessions; // 1: begins, 2: ends
         bool bindingRequested = false;
+        std::vector<int> sensorRequests;  // sensor types, in the order asked for
+        std::string phoneBluetooth;       // the address the phone announced
+        int pairingMethod = 0;
         bool shutdown = false;
         std::string phoneName;
         std::string phoneFingerprint;
@@ -73,6 +83,8 @@ public:
     static constexpr uint8_t kAudioChannel = 4;
     static constexpr uint8_t kSpeechChannel = 5;
     static constexpr uint8_t kMicrophoneChannel = 6;
+    static constexpr uint8_t kBluetoothChannel = 7;
+    static constexpr uint8_t kPhoneStatusChannel = 8;
 
     FakeHeadUnit(Options options, std::function<void(const Bytes &)> send,
                  std::function<void(const std::string &)> log = {});
@@ -91,6 +103,7 @@ public:
     void requestShutdown();
 
     const Stats &stats() const { return m_stats; }
+    static constexpr const char *kCarBluetooth = "00:11:22:33:44:55";
 
     // Receives the H.264 Annex B stream (codec config and pictures, timestamps removed).
     void setVideoSink(std::function<void(const uint8_t *, size_t)> sink) { m_videoSink = std::move(sink); }
@@ -105,6 +118,7 @@ private:
     void log(const std::string &msg);
 
     Options m_opt;
+    bool m_videoSetUp = false; // the phone set up video and got its Config
     std::function<void(const Bytes &)> m_send;
     std::function<void(const std::string &)> m_log;
     std::function<void(const uint8_t *, size_t)> m_videoSink;

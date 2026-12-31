@@ -61,6 +61,7 @@ public:
         std::string deviceName = "Coachman";
         std::string deviceBrand = "Sailfish OS";
         std::string instanceId; // a stable random id for this phone, sent to head units >= 1.6
+        std::string bluetoothAddress; // this phone's, "AA:BB:CC:DD:EE:FF"; empty if unknown
     };
 
     struct Callbacks
@@ -112,6 +113,7 @@ public:
     const ServiceDiscovery &discovery() const { return m_discovery; }
     const VideoConfig &videoConfig() const { return m_videoConfig; }
     std::string headUnitFingerprint() const { return m_tls.peerFingerprint(); }
+    std::string recentTraffic() const; // what was said last, in one line, for when the car drops the link
     std::string headUnitSubject() const { return m_tls.peerSubject(); }
     uint32_t unackedFrames() const { return m_unacked; }
 
@@ -134,6 +136,10 @@ private:
     void startVideo();
     void stopVideo();
     void setVideoFocus(int mode);
+    void onServiceOpened(uint32_t channel);
+    void askNextSensor();
+    void handleSensors(const Message &m);
+    void handleBluetooth(const Message &m);
     void logUnhandled(const char *where, const Message &m);
 
     Config m_config;
@@ -155,6 +161,23 @@ private:
     bool m_videoReady = false;   // the head unit's video config is in
     bool m_videoStarted = false; // START sent, no STOP since
     int m_waitTicks = -1;        // ticks since the head unit said "wait", -1 if it did not
+    int m_ackReportTicks = -1;   // ticks since the picture started, for one report of the car's acks
+    uint32_t m_framesAcked = 0;  // video frames the car has acknowledged
+    std::vector<uint32_t> m_seen; // channel << 16 | message id: what the car has sent, each logged once
+    // The services the official phone opens besides ours: the car may wait for them.
+    int m_sensorChannel = -1;
+    std::vector<int> m_sensorQueue; // still to ask for, one at a time
+    int m_sensorPending = 0;        // asked for, no answer yet
+    int m_sensorWaitTicks = -1;
+    int m_bluetoothChannel = -1;
+    std::vector<uint32_t> m_otherChannels; // opened and listened to, nothing more
+    // What was said last, for when the car drops the link: messages each way (not media,
+    // acks or pings), and when the car last acknowledged video and sound and answered a ping.
+    std::vector<std::string> m_traffic;
+    int64_t m_clockUs = 0;      // the latest tick's time
+    int64_t m_videoAckUs = -1, m_soundAckUs = -1, m_pingAnswerUs = -1; // -1: never
+    void note(const std::string &line);
+    int m_openWaitTicks = 0;               // ticks since the last channel open request
     uint16_t m_huMajor = 1, m_huMinor = 0;
     std::vector<std::string> m_recentlySent; // for "unexpected message", which names none
     uint32_t m_maxUnacked = 1;

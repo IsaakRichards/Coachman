@@ -6,6 +6,12 @@ License:    GPLv3+
 URL:        https://github.com/IsaakRichards/Coachman
 Source0:    %{name}-%{version}.tar.gz
 
+# The neural Czech voice bundles prebuilt libraries (sherpa-onnx, onnxruntime) under
+# the app's data dir. Don't let RPM turn their sonames into unmet dependencies, and
+# don't advertise them as provides.
+%global __requires_exclude ^lib(onnxruntime|sherpa-onnx).*\\.so.*$
+%global __provides_exclude_from ^%{_datadir}/%{name}/piper/.*$
+
 BuildRequires:  cmake >= 3.6
 BuildRequires:  pkgconfig(sailfishapp) >= 1.0.2
 BuildRequires:  pkgconfig(Qt5Core)
@@ -15,6 +21,7 @@ BuildRequires:  pkgconfig(Qt5Quick)
 BuildRequires:  pkgconfig(Qt5Network)
 BuildRequires:  pkgconfig(Qt5DBus)
 BuildRequires:  pkgconfig(Qt5Positioning)
+BuildRequires:  pkgconfig(sqlite3)
 BuildRequires:  pkgconfig(openssl)
 BuildRequires:  pkgconfig(libpulse)
 BuildRequires:  pkgconfig(libpulse-simple)
@@ -45,7 +52,8 @@ cmake .. \
     -DCOACHMAN_BUILD_APP=ON \
     -DCOACHMAN_BUILD_TESTS=OFF \
     -DCOACHMAN_BUILD_TOOLS=OFF \
-    -DCOACHMAN_BUILD_USBD=ON
+    -DCOACHMAN_BUILD_USBD=ON \
+    -DCOACHMAN_WIRELESS=ON
 make %{?_smp_mflags}
 
 %install

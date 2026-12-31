@@ -127,7 +127,29 @@ void FakeHeadUnit::handle(Message &&m)
             vc.fps = kFps30;
             vc.dpi = 140;
             video.videoConfigs.push_back(vc);
+            if (m_opt.waitsForPhoneBluetooth)
+                sensor.sensorTypes = {1, 7, 8, 10, 13}; // location, parking brake, gear, night, driving status
             sd.channels = {input, sensor, video};
+            if (m_opt.waitsForPhoneBluetooth) {
+                ChannelInfo bt;
+                bt.id = kBluetoothChannel;
+                bt.kind = ChannelInfo::Kind::Bluetooth;
+                bt.carBluetoothAddress = kCarBluetooth;
+                bt.pairingMethods = {-1, 2};
+                ChannelInfo phoneStatus;
+                phoneStatus.id = kPhoneStatusChannel;
+                phoneStatus.serviceField = 10;
+                sd.channels.push_back(bt);
+                sd.channels.push_back(phoneStatus);
+                ChannelInfo browser, vendor; // offered, as the Honda does; the phone leaves them closed
+                browser.id = kPhoneStatusChannel + 1;
+                browser.serviceField = 11;
+                vendor.id = kPhoneStatusChannel + 2;
+                vendor.serviceField = 12;
+                vendor.kind = ChannelInfo::Kind::Vendor;
+                sd.channels.push_back(browser);
+                sd.channels.push_back(vendor);
+            }
             if (m_opt.offersAudio) {
                 ChannelInfo speech; // cars have more than one; the phone must find the right one
                 speech.id = kSpeechChannel;
@@ -191,6 +213,8 @@ void FakeHeadUnit::handle(Message &&m)
     }
 
     if (m.control && id == ControlMsg::ChannelOpenRequest) {
+        if (m.channel == kPhoneStatusChannel && !m_opt.answersPhoneStatusOpen)
+            return;
         const bool refused = (m.channel == kAudioChannel || m.channel == kSpeechChannel) && m_opt.refusesAudio;
         if (!refused)
             ++m_stats.channelsOpened;
@@ -210,12 +234,13 @@ void FakeHeadUnit::handle(Message &&m)
             PbWriter resp;
             resp.int64(1, m_opt.saysWait ? 1 : 2).uint(2, m_opt.maxUnacked).uint(3, 0);
             send(Message(kVideoChannel, AvMsg::SetupResponse, false, true, resp.data()));
-            if (!m_opt.saysWait)
+            m_videoSetUp = true;
+            if (!m_opt.saysWait && m_opt.grantsVideoFocus && (!m_opt.waitsForPhoneBluetooth || !m_stats.phoneBluetooth.empty()))
                 setFocus(true);
             break;
         }
         case AvMsg::VideoFocusRequest:
-            break; // granted already after setup, like OpenAuto does
+            break; // granted already after setup, like OpenAuto does (or never, see grantsVideoFocus)
         case AvMsg::StartIndication:
             m_stats.videoStarted = true;
             break;
@@ -322,6 +347,45 @@ void FakeHeadUnit::handle(Message &&m)
         }
         return;
     }
+
+    if (m.channel == kSensorChannel && id == SensorMsg::Request) {
+        const int type = int(readVarintField(m.body(), m.bodySize(), 1, 0));
+        m_stats.sensorRequests.push_back(type);
+        if (!m_opt.answersSensors)
+            return;
+        PbWriter resp;
+        resp.int64(1, 0);
+        send(Message(kSensorChannel, SensorMsg::Response, false, true, resp.data()));
+        if (type == SensorMsg::kDrivingStatus) {
+            PbWriter status, batch;
+            status.uint(1, 0); // unrestricted
+            batch.message(13, status);
+            send(Message(kSensorChannel, SensorMsg::Batch, false, true, batch.data()));
+        }
+        return;
+    }
+
+    if (m.channel == kBluetoothChannel && id == BluetoothMsg::PairingRequest) {
+        PbReader r(m.body(), m.bodySize());
+        PbField f;
+        while (r.next(f)) {
+            if (f.number == 1)
+                m_stats.phoneBluetooth = f.asString();
+            else if (f.number == 2)
+                m_stats.pairingMethod = int(int64_t(f.varint));
+        }
+        log("phone says it is " + m_stats.phoneBluetooth);
+        PbWriter resp;
+        resp.int64(1, 0).boolean(2, true);
+        send(Message(kBluetoothChannel, BluetoothMsg::PairingResponse, false, true, resp.data()));
+        // Now the car knows which phone this is, it shows it (the Honda's behaviour).
+        if (m_opt.waitsForPhoneBluetooth && m_videoSetUp && m_opt.grantsVideoFocus && !m_opt.saysWait)
+            setFocus(true);
+        return;
+    }
+
+    if (m.channel == kPhoneStatusChannel)
+        return;
 
     if (m.channel == kInputChannel && id == InputMsg::BindingRequest) {
         m_stats.bindingRequested = true;

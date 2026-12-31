@@ -28,6 +28,7 @@ struct RouteStep
     QString exitName; // of a motorway: "12B"
     QString road;     // to follow after the turn
     QString text;     // "Turn left onto Main Street"
+    QString textPlain; // the manoeuvre without the road: "Turn left" (for not speaking street names)
     QVector<Lane> lanes; // from left to right; empty if not known or all are good
     double start = 0; // metres from the start of the route
     bool stop = false; // Arrive: at a stop on the way, not at the end
@@ -43,6 +44,10 @@ struct Route
     QVector<double> stops;             // metres to each stop on the way
     QVector<QPointF> pace;             // metres and seconds from the start, rising
     QVector<QPair<double, int>> limits; // from so many metres on, this many km/h; 0: unknown
+
+    struct Congestion { double from = 0, to = 0; int level = 0; }; // level 1 slow .. 3 heavy
+    QVector<Congestion> congestion; // from live traffic, by metres along; empty if unknown
+    int congestionAt(double metres) const; // 0 none, 1 slow .. 3 heavy
 
     bool isEmpty() const { return line.size() < 2; }
     double metres() const { return along.isEmpty() ? 0 : along.last(); }

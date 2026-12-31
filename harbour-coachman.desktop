@@ -5,6 +5,8 @@ Comment=Android Auto for your car's screen
 Icon=harbour-coachman
 Exec=harbour-coachman
 X-Nemo-Application-Type=silica-qt5
+# Lets the CallRack store read the installed version (CI sets it to the build's version).
+X-CallRack-Version=0.1.0
 
 [X-Sailjail]
 # Needs Bluetooth RFCOMM through BlueZ and ConnMan to join the car's Wi-Fi.

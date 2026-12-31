@@ -10,6 +10,7 @@
 #include "coachman/SpeechPlayer.h"
 #include "coachman/WirelessBootstrap.h"
 
+#include <QColor>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QObject>
@@ -31,8 +32,10 @@ class PhoneSpeaker;
 class QGeoPositionInfoSource;
 class QNetworkAccessManager;
 class QTcpSocket;
+class Telephony;
 class UsbLink;
 class VideoSource;
+class AppScreen;
 class VoiceSearch;
 class WifiJoiner;
 
@@ -62,10 +65,23 @@ class Controller : public QObject
     // False while wireless Android Auto is left out of the app (COACHMAN_WIRELESS).
     Q_PROPERTY(bool wirelessAvailable READ wirelessAvailable CONSTANT)
     Q_PROPERTY(bool wiredEnabled READ wiredEnabled WRITE setWiredEnabled NOTIFY settingsChanged)
+    // Keep trying to connect to the remembered car over Bluetooth whenever it is in range.
+    Q_PROPERTY(bool autoConnect READ autoConnect WRITE setAutoConnect NOTIFY settingsChanged)
+    // The name of that remembered car, empty until the first manual wireless connection.
+    Q_PROPERTY(QString autoConnectDevice READ autoConnectDevice NOTIFY settingsChanged)
     Q_PROPERTY(bool usbSwitchMode READ usbSwitchMode WRITE setUsbSwitchMode NOTIFY settingsChanged)
     // Music plays in the car instead of on the phone while connected.
     Q_PROPERTY(bool menuAtBottom READ menuAtBottom WRITE setMenuAtBottom NOTIFY settingsChanged)
     Q_PROPERTY(bool mapOnHome READ mapOnHome WRITE setMapOnHome NOTIFY settingsChanged)
+    Q_PROPERTY(QString carApp READ carApp NOTIFY settingsChanged) // with a page on the car's screen; may be empty
+    Q_PROPERTY(QString testHost READ testHost NOTIFY settingsChanged) // last used for a direct connection
+    Q_PROPERTY(int testPort READ testPort NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList mapApps READ mapApps NOTIFY settingsChanged) // installed apps that can take the maps slot
+    Q_PROPERTY(QString mapApp READ mapApp WRITE setMapApp NOTIFY settingsChanged) // chosen app's package; "" = Coachman's own map
+    Q_PROPERTY(bool clockOnHome READ clockOnHome WRITE setClockOnHome NOTIFY settingsChanged)
+    Q_PROPERTY(int appZoom READ appZoom WRITE setAppZoom NOTIFY settingsChanged) // car-app UI size, percent
+    // The accent colour of the car screen, bound to the phone's ambience from QML.
+    Q_PROPERTY(QColor carAccent READ carAccent WRITE setCarAccent NOTIFY settingsChanged)
     Q_PROPERTY(bool carSound READ carSound WRITE setCarSound NOTIFY settingsChanged)
     Q_PROPERTY(bool carMicrophone READ carMicrophone WRITE setCarMicrophone NOTIFY settingsChanged)
     Q_PROPERTY(QString wiredState READ wiredState NOTIFY wiredStateChanged)
@@ -100,12 +116,28 @@ public:
     bool wirelessAvailable() const;
     bool wiredEnabled() const;
     void setWiredEnabled(bool on);
+    bool autoConnect() const;
+    void setAutoConnect(bool on);
+    QString autoConnectDevice() const;
     bool usbSwitchMode() const;
     void setUsbSwitchMode(bool on);
     bool menuAtBottom() const;
     void setMenuAtBottom(bool on);
     bool mapOnHome() const;
+    QString carApp() const { return m_carApp; }
+    QString testHost() const;
+    int testPort() const;
+    bool appForMaps() const;                 // an installed app is chosen for the maps slot
+    QVariantList mapApps() const;            // installed candidates: [{name, package}]
+    QString mapApp() const;                  // chosen candidate's package, or ""
+    void setMapApp(const QString &package);
+    bool clockOnHome() const;
+    void setClockOnHome(bool on);
+    int appZoom() const;
+    void setAppZoom(int percent);
     void setMapOnHome(bool on);
+    QColor carAccent() const;
+    void setCarAccent(const QColor &c);
     bool carSound() const;
     void setCarSound(bool on);
     bool carMicrophone() const;
@@ -183,12 +215,15 @@ private:
     bool writeCertFiles(const QByteArray &cert, const QByteArray &key); // key empty => cert is combined PEM
     void writeToHeadUnit(const coachman::Bytes &bytes);
     void closeHeadUnitLink();
+    void teardown(); // the cleanup shared by stop() and the internal re-connects
+    void tryAutoConnect(); // called from onTick to reach the remembered car
     void endSession();
     void onSessionState(coachman::PhoneSession::State s);
     void onVideoFocus(bool focused);
     void startSound();
     void startSpeech(const coachman::AudioConfig &config);
     void speak(const QString &text);
+    void chime(); // a short discreet tone to the car speech channel (speed-camera warning)
     void startVoice();
     void dropVoice(); // the screen it was for is gone
     void soundAfterVoice(); // the driver is done speaking
@@ -204,6 +239,16 @@ private:
     WifiJoiner *m_wifiJoiner;
     QTcpSocket *m_socket;
     VideoSource *m_video;
+    AppScreen *m_app;         // an Android app on the car's screen
+    QString m_carApp;         // its name
+    QString m_carAppComponent; // its package/activity to launch; empty = no app chosen
+    bool m_appLive = false;   // its pictures go to the car, instead of ours
+    bool m_appFailed = false; // it closed; not opened again until its page is
+    void updateApp();
+    void resolveCarApp();     // set m_carApp/m_carAppComponent from the stored choice, if installed
+    void setAppLive(bool live);
+    void requestKeyframe(); // from whichever makes the pictures
+    void sendPicture(const QByteArray &data, qint64 ptsUs);
     UsbLink *m_usb;
     QNetworkAccessManager *m_net = nullptr;
     CarScreen *m_screen;
@@ -223,6 +268,7 @@ private:
     QThreadPool m_voicePool; // one thread: the voice is not made for more
     PhoneSpeaker *m_speaker;
     VoiceSearch *m_voice;
+    Telephony *m_telephony = nullptr;
     bool m_voiceListens = false; // so nothing else may sound
     bool m_voicePaused = false;  // the music, which goes on after it
     bool m_voiceFocus = false;   // the car's sound was taken for it
@@ -234,6 +280,7 @@ private:
     bool m_checkingSound = false;
     int m_soundPeak = 0;
     coachman::WifiDetails m_wifi;
+    QString m_callPhotoNumber; // number whose contact photo was last requested, to ask once
     coachman::VideoConfig m_videoConfig;
 
     QString m_status;
@@ -247,4 +294,8 @@ private:
     int m_framesDropped = 0;
     int m_ticks = 0;
     bool m_awake = false;
+    QString m_preferredDevice;      // BlueZ path of the car to auto-connect to, from settings
+    bool m_autoAttempting = false;  // an auto-connect ConnectProfile is in flight
+    bool m_autoPaused = false;      // the user pressed Stop: no auto-connect until they reconnect
+    int m_lastAutoTry = 0;          // tick of the last attempt, to space them out
 };

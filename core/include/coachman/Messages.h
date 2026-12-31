@@ -57,6 +57,12 @@ struct ChannelInfo
     uint32_t touchWidth = 0;               // Input
     uint32_t touchHeight = 0;
     std::vector<uint32_t> keycodes;        // Input
+    std::vector<int> sensorTypes;          // Sensor: what the car can report
+    std::string carBluetoothAddress;       // Bluetooth
+    std::vector<int> pairingMethods;       // Bluetooth: -1 unavailable, 1 OOB, 2 numeric comparison, 3 passkey, 4 PIN
+    int serviceField = 0;                  // which service it is: its field number in the car's list
+
+    std::string describe() const;          // for the log: "sensors (13 10 1)", "bluetooth 00:11:..."
 
     bool isVideo() const { return kind == Kind::AvOutput && streamType == kStreamVideo; }
 };

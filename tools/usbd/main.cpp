@@ -13,11 +13,18 @@
 //                              hold (after this session, ignore the car until it is
 //                              unplugged) | resume
 //                              wifi-on | wifi-join <connman service> <hex passphrase>
+//                              netfix <head unit's address> | netfix-end (see MobileNet.h)
+//                              ofono <dial|answer|hangup|hangupall|mute> … (voice-call
+//                              actions as root; oFono denies them to the app)
+//                              contacts (stream the user's contacts: see sendContacts)
+//                              avatar <number> (copy that contact's photo somewhere the app
+//                              can read it; reply "avatar <number> <path>" or "… -")
 //                            replies/events:
 //                              state <idle|waiting|connected|error|stopped> <detail>
 //                              log <text>
 //                              wifi ok | wifi error <text>
 //                              probe <line> ... probe-end
+//   /run/coachman/usbd.app   an Android app's picture and touches: see AppRunner.h
 //   /run/coachman/usbd.data  raw Android Auto bytes, once the state is "connected"
 //
 // Backends:
@@ -31,13 +38,17 @@
 //
 //   coachman-usbd [--backend auto|ffs|accessory] [--uid 100000] [--keep-usb-moded]
 //   coachman-usbd --probe        print what this phone's kernel supports, then exit
+#include "AppRunner.h"
 #include "Gadget.h"
 #include "LinkWatch.h"
+#include "MobileNet.h"
 #include "Relay.h"
 
 #include "coachman/Aoa.h"
 
 #include <grp.h>
+#include <pwd.h>
+#include <sqlite3.h>
 #include <linux/usb/functionfs.h>
 #include <poll.h>
 #include <signal.h>
@@ -57,7 +68,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,8 +98,8 @@ std::string shell(const std::string &cmd)
     return out;
 }
 
-// Runs dbus-send as root with the group "privileged", which ConnMan requires of
-// whoever changes or joins a network. Returns its pid; its output goes to *output.
+// Runs args[0] (dbus-send or connmanctl) as root with the group "privileged", which ConnMan
+// requires of whoever changes or joins a network. Returns its pid; output goes to *output.
 pid_t connmanCall(const std::vector<std::string> &args, int *output)
 {
     int fds[2];
@@ -103,7 +116,7 @@ pid_t connmanCall(const std::vector<std::string> &args, int *output)
         for (const auto &a : args)
             argv.push_back(const_cast<char *>(a.c_str()));
         argv.push_back(nullptr);
-        ::execvp("dbus-send", argv.data());
+        ::execvp(args.empty() ? "" : args[0].c_str(), argv.data());
         ::_exit(127);
     }
     ::close(fds[1]);
@@ -131,7 +144,7 @@ std::string connmanResult(pid_t pid, int output)
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
         return std::string();
     if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
-        return "dbus-send is not installed";
+        return "helper command not found";
     for (char &c : text)
         if (c == '\n' || c == '\r')
             c = ' ';
@@ -210,7 +223,8 @@ class Daemon
 {
 public:
     Daemon(std::string backend, uid_t uid, bool manageUsbModed)
-        : m_backendPref(std::move(backend)), m_uid(uid), m_manageUsbModed(manageUsbModed)
+        : m_backendPref(std::move(backend)), m_uid(uid), m_manageUsbModed(manageUsbModed),
+          m_net(network(), "/var/lib/coachman/car-wifi")
     {
     }
 
@@ -232,6 +246,12 @@ private:
     void stopBackend();
     void watchPort();
     void wifiJoin(const std::string &args);
+    MobileNet::System network();
+    void pollNetwork();
+    void ofonoCall(const std::string &args);
+    void sendContacts();
+    void sendAvatar(const std::string &number);
+    static std::string digitsTail(const std::string &number); // last up to 9 digits, a match key
     void pollWifi();
     bool makeGadget(uint16_t vendor, uint16_t product, const char *type, std::string &error);
     void handleEp0();
@@ -250,7 +270,10 @@ private:
     uid_t m_uid;
     bool m_manageUsbModed;
 
-    int m_ctlListen = -1, m_dataListen = -1, m_ctl = -1;
+    int m_ctlListen = -1, m_dataListen = -1, m_appListen = -1, m_ctl = -1;
+    std::vector<pid_t> m_appPids;
+    MobileNet m_net;
+    std::vector<std::pair<pid_t, int>> m_connecting; // calls that connect mobile data
     std::string m_ctlBuf;
     State m_state = State::Idle;
     std::string m_stateDetail;
@@ -268,6 +291,7 @@ private:
     bool m_canSwitch = false; // the kernel passes us the car's accessory requests
     LinkWatch m_watch;
     bool m_hold = false; // the user stopped: be a plain phone to the car until unplugged
+    std::map<std::string, std::string> m_avatarByTail; // number tail -> contact image path, from sendContacts
 
     const std::string m_ffsDir = "/run/coachman/ffs";
     bool m_mounted = false;
@@ -719,6 +743,16 @@ void Daemon::handleControl(const std::string &line)
             connmanResult(pid, out);
     } else if (line.rfind("wifi-join ", 0) == 0) {
         wifiJoin(line.substr(10));
+    } else if (line.rfind("netfix ", 0) == 0) {
+        m_net.start(line.substr(7));
+    } else if (line == "netfix-end") {
+        m_net.stop();
+    } else if (line.rfind("ofono ", 0) == 0) {
+        ofonoCall(line.substr(6));
+    } else if (line == "contacts") {
+        sendContacts();
+    } else if (line.rfind("avatar ", 0) == 0) {
+        sendAvatar(line.substr(7));
     } else {
         send("log unknown command: " + line.substr(0, line.find(' ')));
     }
@@ -766,6 +800,353 @@ void Daemon::wifiJoin(const std::string &args)
         send("wifi error could not start dbus-send");
 }
 
+// Makes a voice-call action on oFono as root (the app itself gets AccessDenied). The app sends
+// one validated line; we reply "ofono <action> ok" or "ofono <action> error <message>".
+//   dial <modem> <number> | answer <callpath> | hangup <callpath> |
+//   hangupall <modem> | mute <modem> <true|false>
+void Daemon::ofonoCall(const std::string &args)
+{
+    const size_t s1 = args.find(' ');
+    const std::string action = args.substr(0, s1);
+    const std::string rest = s1 == std::string::npos ? std::string() : args.substr(s1 + 1);
+    const size_t s2 = rest.find(' ');
+    const std::string a1 = rest.substr(0, s2);
+    const std::string a2 = s2 == std::string::npos ? std::string() : rest.substr(s2 + 1);
+
+    const auto validPath = [](const std::string &p) {
+        if (p.size() < 2 || p.size() > 128 || p[0] != '/')
+            return false;
+        for (char c : p)
+            if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '/'))
+                return false;
+        return true;
+    };
+    const auto reply = [&](const std::string &s) { send("ofono " + action + " " + s); };
+
+    std::vector<std::string> cmd = {"dbus-send", "--system", "--print-reply",
+                                    "--reply-timeout=15000", "--dest=org.ofono"};
+    if (action == "dial") {
+        std::string num; // digits and dialling symbols only
+        for (char c : a2)
+            if (std::isdigit(static_cast<unsigned char>(c)) || c == '+' || c == '*' || c == '#')
+                num.push_back(c);
+        if (!validPath(a1) || num.empty()) { reply("error bad request"); return; }
+        // "default" caller-id (some RILs reject an empty string). On a generic "Failed" the
+        // modem state tells the real story, so log it: is it Online and does it carry voice?
+        log("ofono modem: " + shell("dbus-send --system --print-reply --dest=org.ofono " + a1
+            + " org.ofono.Modem.GetProperties 2>&1 | grep -A2 -E 'Online|Interfaces|Powered'"
+              " | tr '\\n' ' ' | sed 's/  */ /g'"));
+        cmd.insert(cmd.end(), {a1, "org.ofono.VoiceCallManager.Dial", "string:" + num, "string:default"});
+    } else if (action == "hangupall") {
+        if (!validPath(a1)) { reply("error bad request"); return; }
+        cmd.insert(cmd.end(), {a1, "org.ofono.VoiceCallManager.HangupAll"});
+    } else if (action == "answer" || action == "hangup") {
+        if (!validPath(a1)) { reply("error bad request"); return; }
+        cmd.insert(cmd.end(), {a1, action == "answer" ? "org.ofono.VoiceCall.Answer"
+                                                      : "org.ofono.VoiceCall.Hangup"});
+    } else if (action == "mute") {
+        if (!validPath(a1) || (a2 != "true" && a2 != "false")) { reply("error bad request"); return; }
+        cmd.insert(cmd.end(), {a1, "org.ofono.CallVolume.SetProperty", "string:Muted",
+                               "variant:boolean:" + a2});
+    } else {
+        reply("error unknown action");
+        return;
+    }
+    int out;
+    const pid_t pid = connmanCall(cmd, &out);
+    const std::string err = pid > 0 ? connmanResult(pid, out) : "could not start dbus-send";
+    reply(err.empty() ? "ok" : "error " + err);
+    log("ofono " + action + (err.empty() ? ": ok" : ": " + err));
+}
+
+// Reads the user's contacts from qtcontacts-sqlite and streams favourites and numbers to
+// the app, one "contact <0|1 favourite> <0|1 primary> <number> <name>" line each (primary
+// marks the one number per contact to show in the favourites list). The app itself cannot
+// reach the privileged database; as root we can. We open it read-write but query_only so
+// SQLite reads the live write-ahead log — immutable/read-only would skip the WAL and miss
+// any contacts not yet checkpointed into the main file. Modern Sailfish splits names,
+// numbers and favourites into their own tables (Names/PhoneNumbers/DisplayLabels/Favorites);
+// older ones keep them as columns of Contacts. We detect which and log what we found, so the
+// in-app Diagnostics shows the real database, schema and count without a terminal.
+void Daemon::sendContacts()
+{
+    const passwd *pw = ::getpwuid(m_uid);
+    const std::string home = pw && pw->pw_dir ? pw->pw_dir : "/home/defaultuser";
+    // The privileged database is the real, aggregated phonebook; the non-privileged one
+    // beside it is usually an empty shadow. Try the privileged path first, then fall back.
+    const std::string candidates[] = {
+        home + "/.local/share/system/privileged/Contacts/qtcontacts-sqlite/contacts.db",
+        home + "/.local/share/system/Contacts/qtcontacts-sqlite/contacts.db",
+    };
+    sqlite3 *h = nullptr;
+    std::string opened;
+    for (const std::string &db : candidates) {
+        if (sqlite3_open_v2(db.c_str(), &h, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK) {
+            opened = db;
+            break;
+        }
+        send(std::string("log contacts: cannot open ") + db + ": " + (h ? sqlite3_errmsg(h) : "open failed"));
+        if (h) {
+            sqlite3_close(h);
+            h = nullptr;
+        }
+    }
+    if (!h) {
+        send("contacts-end");
+        return;
+    }
+    send(std::string("log contacts: db ") + opened);
+    sqlite3_exec(h, "PRAGMA query_only=1;", nullptr, nullptr, nullptr);
+
+    // Detect the modern split-table schema by the presence of the Names table.
+    bool modern = false;
+    {
+        sqlite3_stmt *c = nullptr;
+        if (sqlite3_prepare_v2(h, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Names'",
+                               -1, &c, nullptr) == SQLITE_OK) {
+            modern = (sqlite3_step(c) == SQLITE_ROW);
+            sqlite3_finalize(c);
+        }
+    }
+    send(std::string("log contacts: schema ") + (modern ? "modern" : "legacy"));
+
+    // Contact photos: qtcontacts-sqlite keeps them in an Avatars(contactId, imageUrl) table
+    // (absent on very old schemas). Remember each contact's image path so a later
+    // "avatar <number>" can copy it out for the app. See sendAvatar().
+    m_avatarByTail.clear();
+    std::map<long long, std::string> avatarById;
+    {
+        sqlite3_stmt *a = nullptr;
+        if (sqlite3_prepare_v2(h, "SELECT contactId, imageUrl FROM Avatars "
+                                  "WHERE imageUrl IS NOT NULL AND imageUrl <> ''",
+                               -1, &a, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(a) == SQLITE_ROW) {
+                const long long cid = sqlite3_column_int64(a, 0);
+                const unsigned char *u = sqlite3_column_text(a, 1);
+                if (u && avatarById.find(cid) == avatarById.end())
+                    avatarById[cid] = reinterpret_cast<const char *>(u);
+            }
+            sqlite3_finalize(a);
+        }
+        send("log contacts: " + std::to_string(avatarById.size()) + " avatar(s)");
+    }
+
+    // We read the real phoneNumber, never normalizedNumber: the latter is a shortened
+    // match key (it can drop leading digits), not a dialable number. subTypes and contactId
+    // let us group a contact's numbers and pick its primary (mobile) one. Ordered by contact.
+    const char *sqlModern =
+        "SELECT p.contactId, COALESCE(f.isFavorite,0), "
+        "COALESCE(NULLIF(d.displayLabel,''), "
+        "NULLIF(TRIM(COALESCE(n.firstName,'')||' '||COALESCE(n.lastName,'')),''), "
+        "p.phoneNumber), "
+        "p.phoneNumber, COALESCE(p.subTypes,'') "
+        "FROM PhoneNumbers p "
+        "LEFT JOIN DisplayLabels d ON d.contactId = p.contactId "
+        "LEFT JOIN Names n ON n.contactId = p.contactId "
+        "LEFT JOIN Favorites f ON f.contactId = p.contactId "
+        "WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber <> '' "
+        "ORDER BY p.contactId, p.detailId";
+    const char *sqlLegacy =
+        "SELECT c.contactId, c.isFavorite, "
+        "COALESCE(NULLIF(c.displayLabel,''), TRIM(COALESCE(c.firstName,'')||' '||COALESCE(c.lastName,''))), "
+        "p.phoneNumber, COALESCE(p.subTypes,'') "
+        "FROM Contacts c JOIN PhoneNumbers p ON p.contactId = c.contactId "
+        "WHERE p.phoneNumber IS NOT NULL AND p.phoneNumber <> '' "
+        "ORDER BY c.contactId, p.detailId";
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(h, modern ? sqlModern : sqlLegacy, -1, &st, nullptr) != SQLITE_OK) {
+        send(std::string("log contacts: query failed: ") + sqlite3_errmsg(h));
+        sqlite3_close(h);
+        send("contacts-end");
+        return;
+    }
+
+    // Turn a stored number into E.164: keep only digits and a leading +, map a 00 prefix to +,
+    // and give a bare nine-digit Czech number its +420 so the car dials it with the full code.
+    auto normalize = [](const std::string &raw) {
+        std::string t;
+        for (char ch : raw) {
+            if (std::isdigit(static_cast<unsigned char>(ch)))
+                t.push_back(ch);
+            else if (ch == '+' && t.empty())
+                t.push_back('+');
+        }
+        if (t.empty() || t[0] == '+')
+            return t;
+        if (t.rfind("00", 0) == 0)
+            return std::string("+") + t.substr(2);
+        if (t.size() == 9)
+            return std::string("+420") + t;
+        return t;
+    };
+
+    struct Row { std::string number, name; bool fav; bool mobile; std::string avatar; };
+    std::vector<Row> group;
+    std::set<std::string> sent; // numbers already streamed, to drop duplicate copies
+    long long curId = -1;
+    int n = 0;
+    // Stream every number (so an incoming call matches a name from any of them), but mark one
+    // per contact as primary — the first with a Mobile subtype, else the first. qtcontacts-sqlite
+    // keeps an aggregate and its source copies, so the same number shows up under several
+    // contactIds; de-duplicate by number so each appears once.
+    auto flush = [&]() {
+        if (group.empty())
+            return;
+        size_t primary = 0;
+        for (size_t i = 0; i < group.size(); ++i)
+            if (group[i].mobile) { primary = i; break; }
+        for (size_t i = 0; i < group.size(); ++i) {
+            if (!sent.insert(group[i].number).second)
+                continue; // this number was already streamed (an aggregate/duplicate copy)
+            send("contact " + std::to_string(group[i].fav ? 1 : 0) + " "
+                 + std::to_string(i == primary ? 1 : 0) + " " + group[i].number + " " + group[i].name);
+            if (!group[i].avatar.empty())
+                m_avatarByTail[digitsTail(group[i].number)] = group[i].avatar;
+            ++n;
+        }
+        group.clear();
+    };
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const long long id = sqlite3_column_int64(st, 0);
+        const int fav = sqlite3_column_int(st, 1);
+        const unsigned char *name = sqlite3_column_text(st, 2);
+        const unsigned char *num = sqlite3_column_text(st, 3);
+        const unsigned char *sub = sqlite3_column_text(st, 4);
+        std::string nm = name ? reinterpret_cast<const char *>(name) : "";
+        std::string number = normalize(num ? reinterpret_cast<const char *>(num) : "");
+        std::string sub_s = sub ? reinterpret_cast<const char *>(sub) : "";
+        for (char &ch : nm)
+            if (ch == '\n' || ch == '\r')
+                ch = ' ';
+        if (number.empty())
+            continue;
+        for (char &ch : sub_s)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool mobile = sub_s.find("mobile") != std::string::npos || sub_s.find("cell") != std::string::npos;
+        if (id != curId) {
+            flush();
+            curId = id;
+        }
+        std::string avatar;
+        {
+            auto it = avatarById.find(id);
+            if (it != avatarById.end())
+                avatar = it->second;
+        }
+        group.push_back({number, nm, fav != 0, mobile, avatar});
+    }
+    flush();
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    send("log contacts: sent " + std::to_string(n) + " numbers");
+    send("contacts-end");
+}
+
+MobileNet::System Daemon::network()
+{
+    MobileNet::System s;
+    s.run = [](const std::vector<std::string> &args, std::string *out) {
+        int fd;
+        const pid_t pid = connmanCall(args, &fd);
+        if (pid <= 0)
+            return false;
+        char buf[4096];
+        ssize_t n;
+        out->clear();
+        while ((n = ::read(fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR))
+            if (n > 0)
+                out->append(buf, size_t(n));
+        ::close(fd);
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        while (!out->empty() && out->back() == '\n')
+            out->pop_back();
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    };
+    s.connect = [this](const std::string &path) {
+        int fd;
+        const pid_t pid = connmanCall({"dbus-send", "--system", "--print-reply", "--reply-timeout=60000",
+                                       "--dest=net.connman", path, "net.connman.Service.Connect"}, &fd);
+        if (pid > 0)
+            m_connecting.push_back({pid, fd});
+    };
+    s.log = [this](const std::string &text) { log(text); };
+    return s;
+}
+
+void Daemon::pollNetwork()
+{
+    for (size_t i = m_connecting.size(); i-- > 0;) {
+        siginfo_t info{};
+        if (::waitid(P_PID, id_t(m_connecting[i].first), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == 0)
+            continue; // still connecting
+        const std::string error = connmanResult(m_connecting[i].first, m_connecting[i].second);
+        m_connecting.erase(m_connecting.begin() + long(i));
+        if (!error.empty() && error.find("AlreadyConnected") == std::string::npos
+            && error.find("InProgress") == std::string::npos)
+            log("internet: mobile data would not connect: " + error);
+    }
+    m_net.tick(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::string Daemon::digitsTail(const std::string &number)
+{
+    std::string d;
+    for (char ch : number)
+        if (std::isdigit(static_cast<unsigned char>(ch)))
+            d.push_back(ch);
+    return d.size() > 9 ? d.substr(d.size() - 9) : d;
+}
+
+// Copy a contact's photo (owned by the privileged contacts user, which only root can read)
+// to a world-readable file the unprivileged app can load, and reply with its path — or "-"
+// when the contact has no usable image. The path map is filled by the last sendContacts().
+void Daemon::sendAvatar(const std::string &number)
+{
+    const std::string tail = digitsTail(number);
+    auto it = tail.empty() ? m_avatarByTail.end() : m_avatarByTail.find(tail);
+    if (it == m_avatarByTail.end() || it->second.empty()) {
+        send("avatar " + number + " -");
+        return;
+    }
+    std::string src = it->second;
+    const std::string kFile = "file://";
+    if (src.rfind(kFile, 0) == 0)
+        src = src.substr(kFile.size());
+    if (src.empty() || src[0] != '/') { // not a plain path (e.g. an image:// provider URL)
+        send("avatar " + number + " -");
+        return;
+    }
+    const size_t dot = src.rfind('.');
+    const std::string ext = (dot != std::string::npos && dot + 1 < src.size()) ? src.substr(dot) : std::string(".img");
+    const std::string dst = "/tmp/coachman-avatar-" + tail + ext;
+    const int in = ::open(src.c_str(), O_RDONLY);
+    if (in < 0) {
+        send("log avatar: cannot read " + src);
+        send("avatar " + number + " -");
+        return;
+    }
+    const int out = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        ::close(in);
+        send("avatar " + number + " -");
+        return;
+    }
+    char buf[65536];
+    ssize_t r;
+    bool ok = true;
+    while ((r = ::read(in, buf, sizeof buf)) > 0)
+        if (::write(out, buf, size_t(r)) != r) { ok = false; break; }
+    if (r < 0)
+        ok = false;
+    ::close(in);
+    ::close(out);
+    ::chmod(dst.c_str(), 0644);
+    send(ok ? "avatar " + number + " " + dst : "avatar " + number + " -");
+}
+
 void Daemon::pollWifi()
 {
     if (m_wifiPid <= 0)
@@ -783,12 +1164,14 @@ void Daemon::pollWifi()
 int Daemon::run()
 {
     ::mkdir("/run/coachman", 0755);
+    ::mkdir("/var/lib/coachman", 0755);
     m_ctlListen = listenUnix("/run/coachman/usbd.ctl");
     m_dataListen = listenUnix("/run/coachman/usbd.data");
+    m_appListen = listenUnix("/run/coachman/usbd.app");
     std::fprintf(stderr, "coachman-usbd ready\n");
 
     while (!g_quit) {
-        std::vector<pollfd> fds = {{m_ctlListen, POLLIN, 0}, {m_dataListen, POLLIN, 0}};
+        std::vector<pollfd> fds = {{m_ctlListen, POLLIN, 0}, {m_dataListen, POLLIN, 0}, {m_appListen, POLLIN, 0}};
         if (m_ctl >= 0)
             fds.push_back({m_ctl, POLLIN, 0});
         if (m_ep0 >= 0)
@@ -813,12 +1196,24 @@ int Daemon::run()
                 }
             } else if (p.fd == m_dataListen) {
                 acceptData();
+            } else if (p.fd == m_appListen) {
+                const int fd = ::accept4(m_appListen, nullptr, nullptr, SOCK_CLOEXEC);
+                if (fd >= 0 && allowed(fd) && m_appPids.size() < 3) {
+                    for (const pid_t old : m_appPids)
+                        apprunner::supersede(old);
+                    const pid_t pid = apprunner::serve(fd, "/usr/share/harbour-coachman/appstream.dex");
+                    if (pid > 0)
+                        m_appPids.push_back(pid);
+                }
+                if (fd >= 0)
+                    ::close(fd);
             } else if (p.fd == m_ctl) {
                 char buf[512];
                 const ssize_t n = ::recv(m_ctl, buf, sizeof buf, 0);
                 if (n <= 0) {
                     ::close(m_ctl);
                     m_ctl = -1;
+                    m_net.stop(); // the app is gone
                     continue;
                 }
                 m_ctlBuf.append(buf, size_t(n));
@@ -834,16 +1229,22 @@ int Daemon::run()
                 handleEp0();
             }
         }
+        for (size_t i = m_appPids.size(); i-- > 0;)
+            if (::waitpid(m_appPids[i], nullptr, WNOHANG) != 0)
+                m_appPids.erase(m_appPids.begin() + long(i));
         watchPort();
         pollWifi();
+        pollNetwork();
         pollAccessory();
         checkRelay();
         watchLink();
     }
 
+    m_net.stop();
     disable();
     ::unlink("/run/coachman/usbd.ctl");
     ::unlink("/run/coachman/usbd.data");
+    ::unlink("/run/coachman/usbd.app");
     return 0;
 }
 

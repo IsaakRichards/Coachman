@@ -39,6 +39,9 @@ AndroidApp AndroidApp::find(const QString &package, const QStringList &dirs)
                 else if (key == QLatin1String("X-apkd-packageName"))
                     owner = value;
             }
+            // Match the package the robust way: its X-apkd-packageName, or — since some
+            // AppSupport versions omit that key — the package in the launcher's file name
+            // (apkd_launcher_<package>-…) or in its Exec line.
             if (owner == package && app.installed()) {
                 app.exec.remove(QRegularExpression(QStringLiteral("\\s%[a-zA-Z]\\b"))); // places for files to open
                 return app;

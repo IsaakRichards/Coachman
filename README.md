@@ -5,13 +5,18 @@ Commodore Callback 8020, on a car's Android Auto screen. It speaks the Android A
 projection protocol directly to the head unit, the same way the phone side of
 Android Auto does, with no Google software involved.
 
-> **Status: the first milestone is reached.** On 21 December 2026 a Commodore Callback 8020
-> put its picture on a 2023 Chevrolet Trailblazer's screen over USB. Coachman now shows a
-> home screen, a map with spoken turn-by-turn directions and music controls there, and sends
-> the phone's music to the car's speakers (sound is new, not yet tried in the car). Calls come next.
+![Coachman's car screen, previewed on the phone](coachman.png)
+
+> **Status: it works in the car, wired and wireless.** Driving a Commodore Callback 8020 with a
+> 2023 Chevrolet Trailblazer, Coachman shows its home screen, its own map with spoken
+> turn-by-turn directions (a Czech neural voice in this fork), live traffic on the arrival time,
+> discreet speed-camera warnings and music controls, and plays the phone's music through the
+> car's speakers — confirmed both over USB and over the wireless link, with the phone keeping
+> its own internet (on mobile data) throughout.
 >
-> **Wireless is disabled for now** while wired is being finished. The code is still built and
-> tested; configure with `-DCOACHMAN_WIRELESS=ON` to offer it in the app.
+> **Not working yet:** phone calls (the call screen, contacts and dialling are built, but placing
+> a call is still refused by the modem on this phone). Wireless ships in the app; build with
+> `-DCOACHMAN_WIRELESS=OFF` to leave it out.
 
 ## What works today
 
@@ -20,14 +25,18 @@ Android Auto does, with no Google software involved.
 | Protocol core (framing, TLS, version, service discovery, channels, video setup, acks, touch, ping, shutdown) | ✅ done, covered by tests |
 | Wireless bootstrap messages (Bluetooth RFCOMM: where to connect, car Wi-Fi details) | ✅ done, covered by tests |
 | Fake head unit + PC phone tool, streaming real H.264 end to end over TCP | ✅ done, checked on every push |
-| Sailfish app: Bluetooth via BlueZ, joining the car Wi-Fi via ConnMan, video encoded with the bundled OpenH264, Silica UI | ✅ runs on a Commodore Callback 8020 and shows its picture in a 2023 Chevrolet Trailblazer over USB; 🚧 wireless |
+| Sailfish app: Bluetooth via BlueZ, joining the car Wi-Fi via ConnMan, video encoded with the bundled OpenH264, Silica UI | ✅ runs on a Commodore Callback 8020 and shows its picture in a 2023 Chevrolet Trailblazer over USB |
 | Wired USB: accessory protocol, FunctionFS descriptors, phone-side helper, relay | ✅ done; core and relay covered by tests |
 | Wired USB on the Callback itself | ✅ works in the car |
-| Car screen: clock, music controls (SimpMusic first, or any other MPRIS player), touch and steering-wheel media keys | 🚧 checked on a PC; new in the car |
-| Map: moving, tilted vector map; search and nearby places from the car; a choice of routes; stops on the way; lanes, exits and speed limits; rerouting; tiles stored along the route | 🚧 checked on a PC with real map data; new in the car |
-| Music through the car's speakers, over Android Auto's own sound channel | 🚧 checked on a PC with a real PulseAudio; new in the car |
-| Spoken directions, on the car's own speech channel, with the music turned down meanwhile | 🚧 checked on a PC; new in the car |
-| Live traffic, calls and messages | ⏳ later |
+| Car screen: clock, music controls (SimpMusic first, or any other MPRIS player), touch and steering-wheel media keys | ✅ works in the car |
+| Map: moving, tilted vector map; search and nearby places from the car; a choice of routes; stops on the way; lanes, exits and speed limits; rerouting; tiles stored along the route | ✅ works in the car |
+| Music through the car's speakers, over Android Auto's own sound channel | ✅ works in the car |
+| Spoken directions, on the car's own speech channel, with the music turned down meanwhile | ✅ works in the car (Flite English is built in; this fork adds downloadable neural voices, see [Voices](#voices)) |
+| Live traffic on the arrival time and jams on the route (opt-in, read from Google Maps without an account) | ✅ works in the car |
+| Speed-camera warnings (opt-in, from OpenStreetMap): a discreet badge and a soft chime | ✅ works in the car |
+| Wireless: phone → car over Bluetooth and Wi-Fi, keeping the phone's internet on mobile data | ✅ works in the car (reconfigures the car's Wi-Fi to a gateway-less route and brings mobile data up, so other apps and live traffic keep working) |
+| Phone: incoming/active call screen, favourites and all contacts, dialling by keypad or by name, through oFono (audio via the car's Bluetooth hands-free) | ✅ fully working — caller name and contact photo, answer/reject, in-call mute and hang-up, keypad and by-name dialling; calls are placed through the root helper |
+| Messages | ⏳ later |
 
 ## How a session goes
 
@@ -112,9 +121,10 @@ USB cable:
 
 1. On the phone: turn on **Wired (USB)** in Coachman.
 2. Plug the phone into your Linux PC.
-3. On the PC: `sudo ./coachman-usbhost --save got.h264`
+3. On the PC: `sudo ./coachman-usbhost --save got.h264 --save-audio music.pcm --save-speech speech.pcm`
    (with *Phone first, then switch*, the default: add `--switch VID:PID`, the phone's IDs from `lsusb`).
-4. `ffplay got.h264` shows what the "car" received.
+4. `ffplay got.h264` shows what the "car" received; the `.pcm` files play as above (the music is
+   turned down while the directions play).
 
 ## The log
 
@@ -156,13 +166,60 @@ How it works (`app/src/CarSound.cpp`): Coachman adds an output named `coachman` 
 (`module-pipe-sink`), moves the music to it, Android apps' included, and reads it from a pipe.
 The microphone is not involved. The log names each stream it finds, with its role and group.
 
-`coachman-fakehu --save-audio out.pcm` and `coachman-usbhost --save-audio out.pcm` keep what
-the pretend car hears: `ffplay -f s16le -ar 48000 -ac 2 out.pcm`.
+`coachman-fakehu --save-audio out.pcm` and `coachman-usbhost --save-audio out.pcm` keep the
+music the pretend car hears: `ffplay -f s16le -ar 48000 -ac 2 out.pcm`. Add
+`--save-speech speech.pcm` to keep the spoken directions on their own channel too
+(`ffplay -f s16le -ar 16000 -ac 1 speech.pcm`), to hear that the music was turned down while
+they played.
+
+## Phone
+
+A fourth button, **Phone**, joins Home, Maps and Music in the menu. As with stock Android
+Auto, Coachman only drives the call and draws the screen — the call's audio goes through the
+car's **Bluetooth hands-free**, so the phone must be paired with the car for sound.
+
+* **Incoming and in-progress calls** take over the whole screen, over whatever is shown: an
+  incoming call offers Answer and Decline; an active one shows its timer, Mute and Hang up.
+* **Dialling** has a letter keyboard to find a contact by name and a number keypad to dial.
+  The contact list — favourites first, then everyone, one number each — scrolls with a finger
+  or the up/down arrows. Tapping a contact only selects it (it is ringed and shown in the
+  field); nothing is called until the green **Call** button, which dials the selected contact,
+  or else the number typed. Pressing Call brings up the call screen at once.
+* **Contacts** are read for the app by the root helper **coachman-usbd** (the app cannot open
+  the phone's privileged contacts database itself), over the same control socket it uses for
+  wired USB; numbers are normalised to international form. Calls go through **oFono**,
+  Sailfish's telephony stack.
+
+## Android maps apps — Waze and Google Maps (experimental)
+
+An Android maps app installed in the phone's AppSupport can have a page of its own on the car's
+screen. Currently **Waze** and **Google Maps** are offered; in Settings you pick one (or
+Coachman's own map), and it can take the place of Coachman's maps and sit beside the music on
+the home screen. Touch, Back and an on-screen keyboard work.
+
+**Privacy note:** Waze and Google Maps are Google apps — they usually need a Google account and
+collect your location and trips (for profiling and ads). Coachman's own map and navigation need
+no account and build no profile of you (they only query open map servers). Prefer the built-in
+map if you'd rather not be tracked.
+
+The root helper starts a small program (`tools/androidapp`) inside AppSupport, as the shell user.
+It opens the chosen app on a hidden display, captures it, and sends it as hardware-encoded H.264
+with Coachman's menu drawn on top. The app closes about a minute after the car disconnects. It
+relies on Android calls that are not public, so an AppSupport update can break it. It has been
+tried on one Callback 8020 (Sailfish OS 5.3) with one head unit, over wireless.
+
+The page needs `tools/androidapp/appstream.dex`, made with a JDK and an Android SDK before the
+RPM is built. Without it the app builds all the same, just without Waze:
+
+```sh
+ANDROID_SDK=/path/to/sdk tools/androidapp/build.sh
+```
 
 ## Maps
 
-Coachman draws its own map and works like the one in stock Android Auto, without Google:
-no account, no key, and nothing is sent to a Google server.
+Coachman draws its own map and works like the one in stock Android Auto, without Google: no
+account and no key, and nothing goes to a Google server (the one exception is the optional
+live-traffic feature below, which you turn on yourself).
 
 * **Home** shows the map with the next turn, beside the music (Settings can leave out the map, and
   move the menu bar to the bottom). **Maps** has all of it.
@@ -173,8 +230,13 @@ no account, no key, and nothing is sent to a Google server.
   During a drive a place can be added as a stop on the way.
 * **On the way**: the turn and the one after it, lanes, exit numbers, the speed limit, arrival
   time, an overview of the route, and a new route when you leave this one.
-* **The voice** ([Flite](https://github.com/festvox/flite), American English) is made on the
-  phone. The loudspeaker button silences it.
+* **Live traffic and speed cameras** are optional (Settings), both off by default. Traffic
+  adjusts the arrival time and shades jams on the route; it reads Google Maps without an
+  account (see the notes below). A speed camera ahead brings a discreet badge and a soft chime,
+  from OpenStreetMap data — advisory, and illegal to use while driving in some countries.
+* **The voice** is made on the phone. [Flite](https://github.com/festvox/flite) (American
+  English) is built in and always works; a clearer neural voice for your language can be
+  downloaded in the app (see [Voices](#voices)). The loudspeaker button silences it.
 * **Colours** follow the sun; Settings has *always light* and *always dark*.
 
 **Try the car screen here**, on the app's first page, shows all this on the phone, voice
@@ -199,11 +261,13 @@ Tap the microphone, on the map and on every search page, or press the voice butt
 steering wheel. Then say *"gas station"*, *"take me home"*, *"Joe Patti's Seafood"* or a street and town.
 It stops listening by itself; tapping the microphone again is quicker. *"Never mind"* goes back.
 
-It needs [Speech Note](https://openrepos.net/content/mkiol/speech-note) from OpenRepos on the phone, with an
-English speech-to-text model downloaded in it and chosen as the default. (A build made for
-the Jolla Store lacks the service that other apps use.) A small Whisper model writes street numbers
-as digits, which finds addresses best. Speech becomes text on the phone, without a network; only the
-text is then searched for, as if it were typed.
+It needs [Speech Note](https://openrepos.net/content/mkiol/speech-note) on the phone, with an
+English speech-to-text model downloaded in it and chosen as the default. On the Commodore
+Callback you can install it in one tap from the **CallRack** store (which pulls the author's
+own build) — handy if you can't reach OpenRepos; the author's build is required because the
+one made for the Jolla Store lacks the service other apps use. A small Whisper model writes
+street numbers as digits, which finds addresses best. Speech becomes text on the phone,
+without a network; only the text is then searched for, as if it were typed.
 
 * The car's own microphone is used if the car lends it, and the phone's if not. **Settings → Search
   by voice with the car's microphone** always uses the phone's when off.
@@ -215,13 +279,46 @@ How it works: `core/` opens the car's microphone channel and finds the end of th
 (`VoiceRecorder`), `app/src/VoiceSearch.cpp` talks to Speech Note over D-Bus, and `map/VoiceQuery.cpp`
 tells a category or a saved place from a name.
 
-There is **no live traffic**: no free, anonymous source of it exists, so arrival times are
-those of open roads. Vela gets traffic from Google's web pages without an account (see the
-notes at the end).
+**Live traffic** (Settings → *Live traffic*, off by default, experimental) adjusts the arrival
+time and shades jams on the route. No free, anonymous source of it exists, so Coachman reads
+Google Maps without an account, the way Vela does (see the notes at the end); it may break if
+Google changes, contacts Google only while navigating, and falls back to open-road times when
+it cannot read an answer.
 
 How it works (`map/`): the ground is painted from vector tiles on another thread, somewhat
 larger than the screen, and each frame turns and tilts it into place. Names, the route and
 the arrow go on top. Between GPS fixes the arrow moves on along the route.
+
+## Voices
+
+Spoken directions are synthesised on the phone. [Flite](https://github.com/festvox/flite)
+(`cmu_us_slt`, American English) is built into the app and always works without a download.
+For a clearer, natural voice in your own language, the app can download a small neural
+[Piper](https://github.com/rhasspy/piper) model (Settings → **Voices**). The app offers the
+voice for the phone's current language — the one the directions use — and the catalog has one
+per language Coachman is translated into:
+
+| Language | Voice |
+|---|---|
+| Czech | Kasandra |
+| German | Thorsten |
+| English | Ryan |
+| Polish | Gosia |
+| French | Siwis |
+| Slovak | Lili |
+| Dutch | Ronnie |
+| Finnish | Harri |
+| Russian | Irina |
+| Italian | Paola |
+| Spanish | DaveFX |
+
+A model is about 60 MB and lands in `~/.local/share/harbour-coachman/voices/<lang>.onnx`, where
+it survives app updates until **Remove all voices**. The catalog (`voices.json`) and the models
+are hosted on the project's releases, so voices can be added without a new app build. Flite is
+the fallback whenever no neural model for the language is present, or the neural runtime is
+missing — it ships for **aarch64 only**, so armv7hl phones use the English Flite voice. The
+runtime is [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) with espeak-ng phonemisation
+(`voice/Piper.cpp`, `app/src/VoiceStore.cpp`).
 
 ## The certificate question
 
@@ -309,19 +406,17 @@ carui/       the car screen: drawing, touch and keys (QtGui only)
 video/       H.264 encoder and colour conversion
 voice/       text to speech
 tools/       coachman-fakehu (pretend car over TCP), coachman-usbhost (pretend car over USB),
-             coachman-phone (PC phone side), usbd/ (the phone's wired-mode helper)
+             coachman-phone (PC phone side), usbd/ (the phone's wired-mode helper; also reads the contacts)
 tests/       protocol tests, run in CI with sanitizers
-app/         Sailfish app: Qt 5 / Silica UI, MPRIS, BlueZ, ConnMan
+app/         Sailfish app: Qt 5 / Silica UI, MPRIS, BlueZ, ConnMan, oFono (calls)
 rpm/         package spec
 ```
 
 ## Next steps
 
-1. Try music and spoken directions in the car.
-2. A longer drive with the map, and searching by voice in it.
-3. Live traffic, if there is a way worth taking.
-4. Calls and messages.
-5. Wireless: phone → car over Bluetooth and Wi-Fi.
+1. Get placing a call working (the modem refuses Dial on this phone), then add recent calls
+   and messages.
+2. Harden live traffic against Google's changes, and widen speed-camera coverage.
 
 ## Navigation: a Vela-style Pure Maps provider (future reference)
 

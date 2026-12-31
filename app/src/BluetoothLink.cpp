@@ -24,6 +24,41 @@ QDBusConnection bus()
 {
     return QDBusConnection::systemBus();
 }
+
+// BlueZ's objects: path -> interface -> properties (GetManagedObjects, a{oa{sa{sv}}}).
+using BluezObjects = QMap<QString, QMap<QString, QVariantMap>>;
+
+BluezObjects managedObjects()
+{
+    BluezObjects objects;
+    QDBusMessage msg = QDBusMessage::createMethodCall(kBluez, "/", "org.freedesktop.DBus.ObjectManager",
+                                                      "GetManagedObjects");
+    const QDBusMessage reply = bus().call(msg);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+        return objects;
+    const QDBusArgument arg = reply.arguments().first().value<QDBusArgument>();
+    arg.beginMap();
+    while (!arg.atEnd()) {
+        QDBusObjectPath path;
+        arg.beginMapEntry();
+        arg >> path;
+        QMap<QString, QVariantMap> &ifaces = objects[path.path()];
+        arg.beginMap();
+        while (!arg.atEnd()) {
+            QString iface;
+            QVariantMap props;
+            arg.beginMapEntry();
+            arg >> iface >> props;
+            arg.endMapEntry();
+            ifaces.insert(iface, props);
+        }
+        arg.endMap();
+        arg.endMapEntry();
+    }
+    arg.endMap();
+    return objects;
+}
+
 } // namespace
 
 BluezProfileAdaptor::BluezProfileAdaptor(BluetoothLink *link) : QDBusAbstractAdaptor(link), m_link(link) {}
@@ -128,6 +163,15 @@ QVariantList BluetoothLink::pairedDevices() const
     }
     arg.endMap();
     return out;
+}
+
+QString BluetoothLink::adapterAddress() const
+{
+    const BluezObjects objects = managedObjects();
+    for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) // the first adapter, hci0 on a phone
+        if (it->contains(QStringLiteral("org.bluez.Adapter1")))
+            return it->value(QStringLiteral("org.bluez.Adapter1")).value(QStringLiteral("Address")).toString();
+    return QString();
 }
 
 QString BluetoothLink::deviceName(const QString &path) const
